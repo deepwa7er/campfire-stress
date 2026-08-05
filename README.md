@@ -58,6 +58,9 @@ USER_POOL=200 RAMP_STEPS=25,50,100,200 bin/run.sh scenarios/ramp.js
 # hold a fixed request rate regardless of how the server responds
 ARRIVAL_RATE=50 SUBSCRIBERS=100 bin/run.sh scenarios/arrival.js
 
+# what does a room of this many people cost? (flat, one minute)
+PEOPLE=100 bin/run.sh scenarios/chat.js
+
 # measure how cost scales with room size
 ROOM_SIZE=1000 bin/run.sh
 ```
@@ -92,7 +95,7 @@ See [runner/README.md](runner/README.md).
 The dashboard offers launching **only where a runner answers**, so the deployed
 instance on the VPS stays read-only.
 
-## Two load models, and why it matters
+## Load models, and why it matters
 
 `browsing.js` and `ramp.js` are **closed-loop**: a virtual user acts, sleeps its
 think time, acts again. When the server slows, each VU completes fewer actions —
@@ -114,12 +117,56 @@ subscriptions, so requests are measured against real broadcast fan-out) and
 fixed while varying `SUBSCRIBERS` prices fan-out directly — the change in latency
 is what the extra subscribers cost.
 
-| | closed loop | open model |
-|---|---|---|
-| scenarios | `browsing.js`, `ramp.js` | `arrival.js` |
-| you set | concurrent users | requests per second |
-| when the server slows | offered load drops | work queues, iterations drop |
-| answers | "does N users feel OK?" | "where does it actually break?" |
+`chat.js` sets neither. Its lever is **population**, because in a chat server a
+request rate does not pin down the load: five posts a second cost five hundred
+deliveries a second in a room of a hundred and fifty in a room of ten. Choosing
+people fixes the request rate and the delivery rate together; choosing requests
+fixes neither. See below.
+
+| | closed loop | open model | population |
+|---|---|---|---|
+| scenarios | `browsing.js`, `ramp.js` | `arrival.js` | `chat.js` |
+| you set | concurrent users | requests per second | people in the room |
+| when the server slows | offered load drops | work queues, iterations drop | deliveries fall behind |
+| answers | "does N users feel OK?" | "where does it actually break?" | "what does a room this size cost?" |
+
+## Chat: what a room of N people costs
+
+```sh
+PEOPLE=100 bin/run.sh scenarios/chat.js
+```
+
+`PEOPLE` is the only lever, and the run is **flat** — there is no ramp. A ramp
+answers "when does it break"; this scenario answers "what does a room this size
+cost", and averaging across every size passed through on the way up answers
+neither. Everyone is present for the whole measured window, so one run describes
+one room.
+
+The shape is fixed at **one minute**: 10 seconds for everyone to join, then 50
+seconds of chat.
+
+Joining is deliberately outside the measured window. It is not load — it is the
+cost of getting N browsers into a room — and it is much larger than the chat that
+follows: a room page is ~400KB, so a hundred people arriving move ~40MB in a few
+seconds, against a handful of posts per second afterwards. Left inside the
+window it would be most of what the window contained.
+
+If someone is still arriving when the window opens, the join budget was too small
+for that many people, and the window then holds fewer people than `PEOPLE` claims
+— which understates fan-out. That is recorded as a `join_overrun` error rather
+than absorbed, so a run that measured a smaller room than it advertised says so
+instead of just looking fast.
+
+Everyone shares one clock, taken in `setup()`, so the run ends when it says it
+does. Deadlines used to be relative to each VU's own start, which meant a person
+joining late intended to stay past the end of the test; none could finish inside
+`gracefulStop`, so k6 waited it out in full while those VUs kept posting and kept
+being measured. A 50-second test reported its per-second rates over 65 seconds.
+**Results from before 2026-08-05 carry that dilution** — divide accordingly.
+
+`MESSAGE_INTERVAL_SECONDS` (default 20) is settable from the CLI but is not a
+runner lever and the dashboard does not offer it: it describes how chatty a room
+is, not how much capacity you are asking for.
 
 ## Room size: the fan-out curve
 
@@ -264,6 +311,8 @@ for the full list. The ones that change results most:
 | `VUS` | 50 | concurrent users (closed-loop scenarios) |
 | `ARRIVAL_RATE` | 20 | requests/sec held fixed (`arrival.js`) |
 | `SUBSCRIBERS` | 50 | idle cable clients during an `arrival.js` run |
+| `PEOPLE` | 100 | people in the room (`chat.js`); its only lever |
+| `MESSAGE_INTERVAL_SECONDS` | 20 | seconds between one person's messages (`chat.js`) |
 | `ROOM_SIZE` | unset | target rooms of this membership size; needs `bin/seed-rooms.sh` |
 | `ROOMS_FILE` | `../rooms.json` | sized-room manifest; resolved relative to `lib/session.js` |
 | `USER_POOL` | 200 | distinct identities used from `sessions.json`; keep ≥ `VUS` |
@@ -326,6 +375,7 @@ scenarios/smoke.js     1-user correctness check
 scenarios/browsing.js  steady load at VUS
 scenarios/ramp.js      stepped ramp to find the knee (closed loop)
 scenarios/arrival.js   fixed request rate + idle subscribers (open model)
+scenarios/chat.js      N people in one room, flat, one minute (population)
 bin/run.sh             orchestrates k6 + sampling + collection
 bin/sample-server.sh   server-side resource sampling over SSH
 bin/mint-sessions.sh   generates sessions.json (wraps mint_sessions.rb)

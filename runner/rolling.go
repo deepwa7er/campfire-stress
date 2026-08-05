@@ -183,8 +183,6 @@ func rollingRate(arrived []float64) []Point {
 	return points
 }
 
-
-
 // neededSeries is how many deliveries the server actually owed, second by
 // second: every message posted in the window, times the number of people who
 // had to receive it.

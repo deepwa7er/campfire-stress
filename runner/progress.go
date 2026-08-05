@@ -32,10 +32,30 @@ const bucketSeconds = 10
 // is really doing right now.
 const requestBucketSeconds = 1
 
-// The fixed shape of a run, mirroring scenarios/arrival.js: build up to the
-// target rate over rampSeconds, then hold it for holdSeconds.
+// The fixed shape of an arrival run, mirroring scenarios/arrival.js: build up to
+// the target rate over rampSeconds, then hold it for holdSeconds.
 const rampSeconds = 20
 const holdSeconds = 30
+
+// The fixed shape of a chat run, mirroring scenarios/chat.js: everyone joins at
+// once, then the room chats at a flat rate. There is no ramp, so nothing here
+// feeds targetSeries — a chat run's target line is measured demand, not a
+// predicted curve. These only size the chart's x-axis.
+//
+// Mirrored constants rather than a value read back from the scenario, matching
+// how arrival's shape is already handled. If either shape changes, both places
+// have to change.
+const chatJoinSeconds = 10
+const chatChatSeconds = 50
+
+// scenarioDuration is how long a run of this scenario is expected to last, so
+// the chart can size its x-axis before the data reaches the end.
+func scenarioDuration(scenario string) float64 {
+	if scenario == "chat" {
+		return chatJoinSeconds + chatChatSeconds
+	}
+	return rampSeconds + holdSeconds
+}
 
 type Point struct {
 	T float64 `json:"t"` // seconds since the run started
@@ -142,17 +162,17 @@ func (reg *Registry) Progress(run *Run) Progress {
 	target := leverFloat(run, "ARRIVAL_RATE")
 
 	out := Progress{
-		HostCores:    hostCores,
-		TargetRps:    target,
-		Dropped:      run.progress.dropped,
-		TargetSeries: nil, // filled in below, once the data's extent is known
-		Rps:        run.rolling.series(),
+		HostCores:       hostCores,
+		TargetRps:       target,
+		Dropped:         run.progress.dropped,
+		TargetSeries:    nil, // filled in below, once the data's extent is known
+		Rps:             run.rolling.series(),
 		Deliveries:      run.rolling.deliverySeries(),
 		DeliveryLatency: run.rolling.latencySeries(),
-		StepMs:    int(rollingStep / 1e6),
-		DurationS: rampSeconds + holdSeconds,
-		Latency:   run.progress.series(),
-		CPU:       cpuSeries(filepath.Join(dir, "server.csv"), run.StartedAt.Unix()),
+		StepMs:          int(rollingStep / 1e6),
+		DurationS:       scenarioDuration(run.Scenario),
+		Latency:         run.progress.series(),
+		CPU:             cpuSeries(filepath.Join(dir, "server.csv"), run.StartedAt.Unix()),
 	}
 
 	if n := len(out.Rps); n > 0 {

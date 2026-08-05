@@ -85,6 +85,10 @@ export const PEOPLE = int('PEOPLE', 100);
 // Seconds between one person's messages, jittered. Three a minute is a busy
 // participant; most real people are quieter, and the quiet ones are precisely
 // the expensive ones here because they still receive everything.
+//
+// A property of how chatty a room is, not a capacity dial — so it is settable
+// here and from the CLI, but it is not one of the runner's levers and the
+// dashboard does not offer it. PEOPLE is the one thing a chat run varies.
 export const MESSAGE_INTERVAL_SECONDS = int('MESSAGE_INTERVAL_SECONDS', 20);
 
 // --- Behaviour --------------------------------------------------------------
