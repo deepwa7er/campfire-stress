@@ -1,0 +1,79 @@
+# runner
+
+A small Go service that launches campfire-stress load tests on the machine it
+runs on.
+
+It exists so the [Readout](../../readout) dashboard can start a run from a
+browser while the work happens here — where k6 is installed, where the results
+directory lives, and where the CPU to generate load actually is.
+
+```sh
+go build -o ../bin/runner .
+../bin/runner --harness .. --addr 127.0.0.1:7881
+```
+
+On first start it writes a random token to `<harness>/.runner-token` (mode 0600).
+Readout reads that file.
+
+## It is not a command executor
+
+This is the part worth being careful about: an HTTP endpoint on a developer
+machine that spawns processes is exactly what a malicious web page would like to
+reach. The design is narrow on purpose.
+
+- **The command is fixed.** It always runs `bin/run.sh`. Callers choose a
+  scenario by *name* from an allowlist, never by path.
+- **Every lever is parsed and re-serialised.** Numbers are bounded, durations
+  must match k6's `90s` / `1m30s` shape, lists must be positive integers. A value
+  that does not parse never reaches the process, so a shell metacharacter in a
+  duration field is rejected rather than passed along.
+- **Unknown levers are refused**, rather than forwarded as environment.
+- **Loopback only**, plus a shared token in `X-Runner-Token`. The custom header
+  matters beyond authentication: a browser cannot set one cross-origin without a
+  preflight, and no CORS headers are ever sent — so a hostile page cannot drive
+  the service through your own browser.
+- `/healthz` is the one unauthenticated route, so a client can tell *down* from
+  *rejected* without holding a token.
+
+Bounds are also a correctness feature, not only a safety one. A mistyped `99999`
+in the VUs field would exhaust this machine and measure the harness rather than
+Campfire; it is rejected with a message instead.
+
+## One run at a time
+
+A second launch gets `409 Conflict`. This is a correctness rule, not resource
+politeness: two load tests sharing this machine as the generator and the same
+Campfire instance as the target would each measure the other. Overlapping results
+are not noisy, they are meaningless.
+
+## Killing the whole tree
+
+`bin/run.sh` spawns k6 *and* an SSH sampler on `fedora-1`. The child is started
+in its own process group and cancellation signals the group, so stopping a run
+takes down k6, the script, and the remote sampler together.
+
+That is not hypothetical caution. An earlier version of the harness killed only
+the parent, which left remote sampling loops running on `fedora-1` for an hour,
+appending to finished runs' `server.csv` files and quietly corrupting their peak
+figures. The service also terminates any active run on shutdown, so stopping it
+never leaves a load test hammering the target unsupervised.
+
+## API
+
+| | |
+|---|---|
+| `GET /healthz` | liveness + whether a run is active (no token) |
+| `GET /scenarios` | the allowlist |
+| `GET /runs` | all runs this process has started, newest first |
+| `POST /runs` | start a run — `{"scenario":"browsing","levers":{"VUS":"50"},"note":"..."}` |
+| `GET /runs/{id}` | one run's state |
+| `GET /runs/{id}/log` | tail of the harness output, as plain text |
+| `POST /runs/{id}/cancel` | terminate the process group |
+
+A run's `id` is also its results directory name: the service sets `RUN_STAMP`, so
+it knows the output path the moment the run starts rather than scraping it back
+out of the logs.
+
+State is in memory. Restarting the service forgets the run list, but nothing is
+lost — `results/<id>/` on disk is the durable record, and Readout imports from
+there.

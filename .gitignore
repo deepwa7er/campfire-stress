@@ -1,0 +1,13 @@
+results/
+
+# Signed session cookies for the performance instance. These are working
+# credentials for that (throwaway) app, and they go stale on every rebuild --
+# regenerate with bin/mint-sessions.sh rather than committing them.
+sessions.json
+
+# Sized-room manifest; regenerate with bin/seed-rooms.sh after any reseed.
+rooms.json
+
+# Built Go binary and the runner's generated token.
+bin/runner
+.runner-token

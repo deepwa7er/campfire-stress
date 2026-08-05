@@ -1,0 +1,419 @@
+package main
+
+import (
+	"bufio"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// Live progress for a run in flight: is the server keeping up, and how hard is
+// it working?
+//
+// Accumulated incrementally rather than recomputed from a tail of metrics.csv.
+// The tail approach was cheap but wrong in two visible ways: the x-axis only
+// ever covered the last ~50 seconds, so the chart was a keyhole that scrolled
+// rather than a picture of the run; and when the tail happened to hold few
+// samples the series thinned out or emptied, making the chart flicker.
+//
+// Reading only the bytes appended since the last poll is cheaper still — this
+// machine is the load generator and must not be slowed down by something
+// watching it — while keeping the whole run on screen.
+const bucketSeconds = 10
+
+// Requests are counted per SECOND, not per latency bucket.
+//
+// Counting needs no sample population the way a percentile does, so there is
+// nothing to gain from grouping — and grouping actively hurts here: a ten-second
+// average smooths away the second-to-second movement that shows what the server
+// is really doing right now.
+const requestBucketSeconds = 1
+
+// The fixed shape of a run, mirroring scenarios/arrival.js: build up to the
+// target rate over rampSeconds, then hold it for holdSeconds.
+const rampSeconds = 20
+const holdSeconds = 30
+
+type Point struct {
+	T float64 `json:"t"` // seconds since the run started
+	V float64 `json:"v"`
+}
+
+type Progress struct {
+	// Requests the server finished per second: one point every 33ms, each
+	// counting the preceding full second. Smooth enough to animate, wide enough
+	// that each value still means something. See rolling.go.
+	Rps []Point `json:"rps"`
+
+	// Messages delivered per second: the same rolling window applied to
+	// broadcasts. For a chat server this is the real workload -- one message
+	// into a room of N people costs one request and N deliveries.
+	Deliveries []Point `json:"deliveries"`
+
+	// Average milliseconds between a message being sent and arriving on someone
+	// else's screen. The number that decides whether a room is usable: a server
+	// can deliver almost everything and still be seconds behind.
+	DeliveryLatency []Point `json:"delivery_latency"`
+
+	// Milliseconds between points, so the browser knows how fast to play them.
+	StepMs int `json:"step_ms"`
+
+	// How long the run will last, in seconds. Sent so the chart can size its
+	// axes once, up front, instead of rescaling as data arrives -- a frame that
+	// keeps resizing makes the line look like it is moving when it is not.
+	DurationS float64 `json:"duration_s"`
+
+	// p95 request latency in milliseconds, bucketed, for the whole run so far.
+	Latency []Point `json:"latency"`
+
+	// Container CPU as a percentage of ONE core. Included because latency alone
+	// cannot say *why*: a knee with CPU headroom is not a compute limit.
+	CPU []Point `json:"cpu"`
+
+	// What was asked for, so the chart can show the gap between requested and
+	// achieved -- which is the entire question an open-model run answers.
+	TargetRps float64 `json:"target_rps"`
+
+	// Requests k6 could not even launch. If this is non-zero the GENERATOR ran
+	// out of capacity, and the shortfall is not the server's fault.
+	Dropped int `json:"dropped"`
+
+	// The rate the test intended to send, second by second -- rising through the
+	// ramp, then flat.
+	//
+	// Drawn as a series rather than a flat line at the target, because a flat
+	// line claims the full rate was being sent from the first second and makes
+	// the ramp invisible. Reading that as "it never sent less than the target"
+	// is the correct reading of a chart that was wrong.
+	TargetSeries []Point `json:"target_series"`
+
+	LatestRps     float64 `json:"latest_rps"`
+	LatestLatency float64 `json:"latest_latency"`
+	LatestCPU     float64 `json:"latest_cpu"`
+	HostCores     int     `json:"host_cores"`
+}
+
+// fedora-1's core count, used to render CPU as a share of the whole box.
+const hostCores = 8
+
+// progressState is the per-run accumulator. Raw samples are kept only for
+// buckets still receiving data; once a bucket is complete it collapses to a
+// single number, so memory stays flat however long a run lasts.
+type progressState struct {
+	offset int64               // bytes of metrics.csv already consumed
+	open   map[int64][]float64 // bucket -> raw latency samples, still filling
+	closed map[int64]float64   // bucket -> p95, final
+
+	// Completed requests per bucket. Counting is enough -- every http_reqs row
+	// in k6's output represents one finished request.
+	requests map[int64]int
+
+	// Iterations k6 abandoned because it had no free VU to run them.
+	dropped int
+}
+
+func newProgressState() *progressState {
+	return &progressState{
+		open:     map[int64][]float64{},
+		closed:   map[int64]float64{},
+		requests: map[int64]int{},
+	}
+}
+
+func (reg *Registry) Progress(run *Run) Progress {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+
+	if run.progress == nil {
+		run.progress = newProgressState()
+	}
+
+	dir := filepath.Join(reg.harnessDir, run.ResultsDir)
+	run.progress.consume(filepath.Join(dir, "metrics.csv"), run.StartedAt.Unix())
+
+	if run.rolling == nil {
+		run.rolling = newRollingState()
+	}
+	run.rolling.consume(filepath.Join(dir, "metrics.json"))
+
+	target := leverFloat(run, "ARRIVAL_RATE")
+
+	out := Progress{
+		HostCores:    hostCores,
+		TargetRps:    target,
+		Dropped:      run.progress.dropped,
+		TargetSeries: nil, // filled in below, once the data's extent is known
+		Rps:        run.rolling.series(),
+		Deliveries:      run.rolling.deliverySeries(),
+		DeliveryLatency: run.rolling.latencySeries(),
+		StepMs:    int(rollingStep / 1e6),
+		DurationS: rampSeconds + holdSeconds,
+		Latency:   run.progress.series(),
+		CPU:       cpuSeries(filepath.Join(dir, "server.csv"), run.StartedAt.Unix()),
+	}
+
+	if n := len(out.Rps); n > 0 {
+		out.LatestRps = out.Rps[n-1].V
+	}
+	if n := len(out.Latency); n > 0 {
+		out.LatestLatency = out.Latency[n-1].V
+	}
+	if n := len(out.CPU); n > 0 {
+		out.LatestCPU = out.CPU[n-1].V
+	}
+
+	// Sampled to the same 33ms grid as the data, so the two lines align.
+	//
+	// Which target depends on what the run is doing: a request test aims at a
+	// rate you chose, a chat test aims at the deliveries implied by the number
+	// of people present.
+	if leverFloat(run, "PEOPLE") > 0 {
+		// Measured demand, not predicted: see rolling.go's neededSeries.
+		out.TargetSeries = run.rolling.neededSeries()
+	} else if n := len(out.Rps); n > 0 {
+		out.TargetSeries = targetSeries(target, out.Rps[n-1].T)
+	}
+
+	return out
+}
+
+// consume reads whatever has been appended since the last call.
+func (s *progressState) consume(path string, start int64) {
+	file, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil || info.Size() <= s.offset {
+		return // nothing new
+	}
+
+	if _, err := file.Seek(s.offset, io.SeekStart); err != nil {
+		return
+	}
+
+	reader := bufio.NewReader(file)
+	consumed := s.offset
+
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			// A trailing fragment means k6 is mid-write. Leave the offset before
+			// it so the line is read whole on the next poll rather than parsed
+			// in halves.
+			break
+		}
+		consumed += int64(len(line))
+
+		if strings.HasPrefix(line, "http_reqs,") {
+			if at, err := strconv.ParseInt(strings.SplitN(line, ",", 4)[1], 10, 64); err == nil {
+				if bucket := (at - start) / requestBucketSeconds; bucket >= 0 {
+					s.requests[bucket]++
+				}
+			}
+			continue
+		}
+
+		if strings.HasPrefix(line, "dropped_iterations,") {
+			s.dropped++
+			continue
+		}
+
+		if !strings.HasPrefix(line, "http_req_duration,") {
+			continue
+		}
+		parts := strings.SplitN(line, ",", 4)
+		if len(parts) < 3 {
+			continue
+		}
+		at, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		value, err := strconv.ParseFloat(parts[2], 64)
+		if err != nil {
+			continue
+		}
+
+		bucket := (at - start) / bucketSeconds
+		if bucket < 0 {
+			continue
+		}
+		s.open[bucket] = append(s.open[bucket], value)
+	}
+
+	s.offset = consumed
+	s.closeCompleted()
+}
+
+// closeCompleted collapses every bucket older than the newest one into its p95
+// and releases the raw samples.
+func (s *progressState) closeCompleted() {
+	newest := int64(-1)
+	for bucket := range s.open {
+		if bucket > newest {
+			newest = bucket
+		}
+	}
+
+	for bucket, values := range s.open {
+		if bucket < newest {
+			s.closed[bucket] = percentile(values, 95)
+			delete(s.open, bucket)
+		}
+	}
+}
+
+// rpsSeries returns one point per second: requests completed in that second.
+//
+// The newest second is excluded because it is still filling — including it would
+// draw a sharp drop at the right-hand edge on every single poll, looking like a
+// collapse that is not happening. k6 flushes its CSV about once a second, so
+// dropping exactly one keeps the line honest without lagging noticeably.
+func (s *progressState) rpsSeries() []Point {
+	if len(s.requests) == 0 {
+		return nil
+	}
+
+	newest := int64(-1)
+	for bucket := range s.requests {
+		if bucket > newest {
+			newest = bucket
+		}
+	}
+
+	buckets := make([]int64, 0, len(s.requests))
+	for bucket := range s.requests {
+		if bucket < newest {
+			buckets = append(buckets, bucket)
+		}
+	}
+	sort.Slice(buckets, func(i, j int) bool { return buckets[i] < buckets[j] })
+
+	points := make([]Point, 0, len(buckets))
+	for _, bucket := range buckets {
+		points = append(points, Point{
+			T: float64(bucket * requestBucketSeconds),
+			V: float64(s.requests[bucket]) / float64(requestBucketSeconds),
+		})
+	}
+	return points
+}
+
+// targetSeries reconstructs the intended send rate over time.
+//
+// The ramp starts when k6's executor does, which is after setup has loaded and
+// probed the session pool -- so it is anchored to the first second that saw any
+// request rather than to the moment the process was spawned. Anchoring at zero
+// would draw the ramp several seconds to the left of where it really happened.
+func targetSeries(target float64, until float64) []Point {
+	if target <= 0 || until <= 0 {
+		return nil
+	}
+
+	step := rollingStep.Seconds()
+	points := make([]Point, 0, int(until/step)+1)
+
+	for t := 0.0; t <= until; t += step {
+		rate := target
+		if t < rampSeconds {
+			rate = target * t / rampSeconds
+		}
+		points = append(points, Point{T: t, V: rate})
+	}
+	return points
+}
+
+func (s *progressState) series() []Point {
+	combined := make(map[int64]float64, len(s.closed)+len(s.open))
+	for bucket, v := range s.closed {
+		combined[bucket] = v
+	}
+	// The newest bucket is still filling; show it as provisional rather than
+	// withholding it, so the chart tracks the present rather than lagging a
+	// full bucket behind.
+	for bucket, values := range s.open {
+		combined[bucket] = percentile(values, 95)
+	}
+
+	buckets := make([]int64, 0, len(combined))
+	for bucket := range combined {
+		buckets = append(buckets, bucket)
+	}
+	sort.Slice(buckets, func(i, j int) bool { return buckets[i] < buckets[j] })
+
+	points := make([]Point, 0, len(buckets))
+	for _, bucket := range buckets {
+		points = append(points, Point{T: float64(bucket * bucketSeconds), V: combined[bucket]})
+	}
+	return points
+}
+
+// cpuSeries reads the whole server sampler file, which is one row every few
+// seconds and therefore small enough not to bother tracking an offset for.
+func cpuSeries(path string, start int64) []Point {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+
+	var points []Point
+	for i, line := range strings.Split(string(data), "\n") {
+		if i == 0 || strings.HasPrefix(line, "#") || line == "" {
+			continue
+		}
+		fields := strings.Split(line, ",")
+		if len(fields) < 2 {
+			continue
+		}
+		at, err := strconv.ParseInt(fields[0], 10, 64)
+		if err != nil {
+			continue
+		}
+		cpu, err := strconv.ParseFloat(fields[1], 64)
+		if err != nil {
+			continue
+		}
+		points = append(points, Point{T: float64(at - start), V: cpu})
+	}
+	return points
+}
+
+// percentile matches the linear-interpolated definition k6 and the dashboard's
+// analyzer both use, so a live reading and the imported one mean the same thing.
+func percentile(values []float64, pct float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	sorted := append([]float64(nil), values...)
+	sort.Float64s(sorted)
+	if len(sorted) == 1 {
+		return sorted[0]
+	}
+
+	rank := float64(len(sorted)-1) * pct / 100
+	lower := int(rank)
+	upper := lower + 1
+	if upper > len(sorted)-1 {
+		upper = len(sorted) - 1
+	}
+	return sorted[lower] + (sorted[upper]-sorted[lower])*(rank-float64(lower))
+}
+
+// leverFloat reads a numeric lever off a run, or 0 if it was not set.
+func leverFloat(run *Run, name string) float64 {
+	raw, ok := run.Levers[name]
+	if !ok {
+		return 0
+	}
+	parsed, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0
+	}
+	return parsed
+}

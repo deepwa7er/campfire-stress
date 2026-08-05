@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd agent for the campfire-stress runner on the dev box.
+
+  This is a TEMPLATE. Copy it to ~/Library/LaunchAgents/, replace the __HOME__
+  placeholders, then load it — or just run deploy/install-runner-agent.sh, which
+  does both.
+
+  Like source's and atlas's agents, it launches through a login fish shell so the
+  daemon inherits the same PATH that interactive use has. That is load-bearing
+  here rather than cosmetic: the runner executes bin/run.sh, which invokes `k6`
+  from /opt/homebrew/bin plus ssh and rsync. Under launchd's bare default PATH
+  every run would fail at the first command.
+
+  It binds `tailscale`, meaning this machine's tailnet IPv4, resolved at startup
+  (a node's tailnet IP is not a constant — restarting the agent re-resolves it).
+  That is what lets the dashboard on the VPS drive it, so there is ONE Readout
+  rather than a local copy and a deployed copy with different abilities.
+
+  The consequence is worth stating plainly: a service that starts processes on
+  this laptop is now reachable from every device on the tailnet. It is far
+  narrower than an arbitrary command endpoint — fixed command, allowlisted
+  scenarios, bounded levers, shared token — but it is the same category of
+  exposure that breakwater.toml flags for the `harness` route.
+
+  --publish-cmd ships each finished run's results to the dashboard, since the
+  results are written here and the dashboard is not.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.deepwa7er.readout-runner</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/fish</string>
+    <string>-l</string>
+    <string>-c</string>
+    <string>exec __HOME__/code/campfire-stress/bin/runner --harness __HOME__/code/campfire-stress --addr tailscale:7881 --publish-cmd __HOME__/code/readout/bin/publish</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/readout-runner.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/readout-runner.log</string>
+</dict>
+</plist>
