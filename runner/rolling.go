@@ -268,11 +268,22 @@ func (r *rollingState) latencySeries() []Point {
 			lo++
 		}
 
-		mean := 0.0
-		if hi > lo {
-			mean = sum / float64(hi-lo)
+		// A window containing no messages has no mean, and 0 is the worst
+		// available lie about it: on a chart labelled "how long a message takes
+		// to arrive", a flat line along the axis reads as "instantly" when what
+		// happened is "there were none". Every chat run now opens with ten such
+		// seconds while people are still joining, so this was the first thing on
+		// the chart and it said the room was perfect.
+		//
+		// Emitting no point instead. A leading gap simply starts the line where
+		// the messages start. A gap in the middle — a whole second in which
+		// nothing at all was delivered — is drawn as a straight line across it,
+		// which is worth knowing about; the deliveries chart shows that second
+		// as the zero it really was.
+		if hi == lo {
+			continue
 		}
-		points = append(points, Point{T: t, V: mean})
+		points = append(points, Point{T: t, V: sum / float64(hi-lo)})
 	}
 
 	return points
