@@ -8,6 +8,9 @@ sessions.json
 # Sized-room manifest; regenerate with bin/seed-rooms.sh after any reseed.
 rooms.json
 
-# Built Go binary and the runner's generated token.
+# Built Go binary and the runner's generated token. The second entry is what a
+# bare `go build ./...` inside runner/ leaves behind, as opposed to the
+# `go build -o ../bin/runner .` the README and installer use.
 bin/runner
+runner/runner
 .runner-token
