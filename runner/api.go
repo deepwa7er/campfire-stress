@@ -123,6 +123,7 @@ func (a *API) progress(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "no such run")
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, a.registry.Progress(run))
 }
 
