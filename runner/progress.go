@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Live progress for a run in flight: is the server keeping up, and how hard is
@@ -48,13 +49,102 @@ const holdSeconds = 30
 const chatJoinSeconds = 10
 const chatChatSeconds = 50
 
-// scenarioDuration is how long a run of this scenario is expected to last, so
-// the chart can size its x-axis before the data reaches the end.
-func scenarioDuration(scenario string) float64 {
-	if scenario == "chat" || scenario == "enterprise" {
+// The shape of a ramping-VUs run, mirroring config.js: climb to VUS over
+// RAMP_UP, hold it for HOLD, then come back down over RAMP_DOWN. Used by
+// browsing.js and enterprise.js, and every part of it is a lever, so these are
+// only the defaults for the parts a caller did not set.
+const defaultRampUpSeconds = 30
+const defaultHoldSeconds = 120
+const defaultRampDownSeconds = 15
+
+// The shape of a stepped ramp, mirroring scenarios/ramp.js: ramp into each step,
+// hold it, and finally come back to zero over a fixed twenty seconds.
+const defaultStepRampSeconds = 20
+const defaultStepHoldSeconds = 90
+const defaultRampStepCount = 4 // RAMP_STEPS defaults to 25,50,100,200
+const rampFinishSeconds = 20
+
+// A smoke run is a single iteration through every path, so it has no configured
+// duration at all. Twenty seconds is what one takes in practice; it exists only
+// to give the axis a width before the first point arrives, and the axis grows if
+// the run outlives it.
+const smokeSeconds = 20
+
+// scenarioDuration is how long this run is expected to last, so the chart can
+// size its x-axis before the data reaches the end.
+//
+// Read from the run's own levers rather than the scenario name alone. Getting
+// this wrong is not cosmetic: the chart sizes its axis once and then only ever
+// grows it, so an under-estimate makes the frame stretch continuously as data
+// arrives — the "breathing" rescale the fixed axis exists to prevent. Enterprise
+// runs were charted against chat's fixed sixty seconds while actually running
+// over three minutes, which did exactly that.
+//
+// The shapes are mirrored from the scenarios rather than read back out of them.
+// If a scenario's shape changes, it has to change here too.
+func scenarioDuration(run *Run) float64 {
+	switch run.Scenario {
+	case "chat":
+		// No ramp: everyone joins, then the room chats for a fixed window.
 		return chatJoinSeconds + chatChatSeconds
+
+	case "arrival":
+		// Fixed in the scenario itself, not settable.
+		return rampSeconds + holdSeconds
+
+	case "smoke":
+		return smokeSeconds
+
+	case "ramp":
+		steps := leverListLength(run, "RAMP_STEPS", defaultRampStepCount)
+		perStep := leverSeconds(run, "STEP_RAMP", defaultStepRampSeconds) +
+			leverSeconds(run, "STEP_HOLD", defaultStepHoldSeconds)
+		return float64(steps)*perStep + rampFinishSeconds
+
+	default:
+		// browsing and enterprise: ramp up, hold, ramp down.
+		return leverSeconds(run, "RAMP_UP", defaultRampUpSeconds) +
+			leverSeconds(run, "HOLD", defaultHoldSeconds) +
+			leverSeconds(run, "RAMP_DOWN", defaultRampDownSeconds)
 	}
-	return rampSeconds + holdSeconds
+}
+
+// leverSeconds reads a duration lever ("90s", "2m", "1m30s") in seconds.
+//
+// Falls back to the scenario's own default whenever the lever is absent or
+// unparseable, which is the same value k6 would have used: a lever is only ever
+// present here if the runner's allowlist already accepted its shape.
+func leverSeconds(run *Run, name string, fallback float64) float64 {
+	raw, ok := run.Levers[name]
+	if !ok || raw == "" {
+		return fallback
+	}
+
+	parsed, err := time.ParseDuration(raw)
+	if err != nil || parsed <= 0 {
+		return fallback
+	}
+	return parsed.Seconds()
+}
+
+// leverListLength counts the entries in a comma-separated lever such as
+// RAMP_STEPS, which decides how many holds a stepped ramp performs.
+func leverListLength(run *Run, name string, fallback int) int {
+	raw, ok := run.Levers[name]
+	if !ok || raw == "" {
+		return fallback
+	}
+
+	count := 0
+	for _, field := range strings.Split(raw, ",") {
+		if strings.TrimSpace(field) != "" {
+			count++
+		}
+	}
+	if count == 0 {
+		return fallback
+	}
+	return count
 }
 
 type Point struct {
@@ -170,7 +260,7 @@ func (reg *Registry) Progress(run *Run) Progress {
 		Deliveries:      run.rolling.deliverySeries(),
 		DeliveryLatency: run.rolling.latencySeries(),
 		StepMs:          int(rollingStep / 1e6),
-		DurationS:       scenarioDuration(run.Scenario),
+		DurationS:       scenarioDuration(run),
 		Latency:         run.progress.series(),
 		CPU:             cpuSeries(filepath.Join(dir, "server.csv"), run.StartedAt.Unix()),
 	}

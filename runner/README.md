@@ -68,7 +68,16 @@ never leaves a load test hammering the target unsupervised.
 | `POST /runs` | start a run — `{"scenario":"browsing","levers":{"VUS":"50"},"note":"..."}` |
 | `GET /runs/{id}` | one run's state |
 | `GET /runs/{id}/log` | tail of the harness output, as plain text |
+| `GET /runs/{id}/progress` | the live series the dashboard charts |
 | `POST /runs/{id}/cancel` | terminate the process group |
+
+`progress` reports `duration_s`, how long the run is expected to last, so the
+chart can size its x-axis once instead of rescaling as data arrives. It is
+derived from the run's own shape — the scenario plus whichever duration levers
+were set — and the shapes are mirrored from the scenarios in `progress.go`. If a
+scenario's stages change, that mirror has to change with it: enterprise runs were
+reported as chat's fixed sixty seconds while actually running for nearly three
+minutes, and the chart stretched for the whole run.
 
 A run's `id` is also its results directory name: the service sets `RUN_STAMP`, so
 it knows the output path the moment the run starts rather than scraping it back
