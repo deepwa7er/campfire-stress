@@ -51,7 +51,7 @@ const chatChatSeconds = 50
 // scenarioDuration is how long a run of this scenario is expected to last, so
 // the chart can size its x-axis before the data reaches the end.
 func scenarioDuration(scenario string) float64 {
-	if scenario == "chat" {
+	if scenario == "chat" || scenario == "enterprise" {
 		return chatJoinSeconds + chatChatSeconds
 	}
 	return rampSeconds + holdSeconds
