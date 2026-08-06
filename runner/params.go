@@ -19,11 +19,12 @@ import (
 // Scenarios that may be launched. A path outside this set is rejected rather
 // than passed through, so no caller can point the runner at another script.
 var allowedScenarios = map[string]string{
-	"smoke":    "scenarios/smoke.js",
-	"browsing": "scenarios/browsing.js",
-	"ramp":     "scenarios/ramp.js",
-	"arrival":  "scenarios/arrival.js",
-	"chat":     "scenarios/chat.js",
+	"smoke":      "scenarios/smoke.js",
+	"browsing":   "scenarios/browsing.js",
+	"ramp":       "scenarios/ramp.js",
+	"arrival":    "scenarios/arrival.js",
+	"chat":       "scenarios/chat.js",
+	"enterprise": "scenarios/enterprise.js",
 }
 
 // Numeric levers, with the bounds that make a run meaningful.
