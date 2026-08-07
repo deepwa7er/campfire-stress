@@ -70,6 +70,23 @@ const rampFinishSeconds = 20
 // the run outlives it.
 const smokeSeconds = 20
 
+// runShape is everything the progress computation needs to know about a run:
+// enough to size the axes, choose a target series, and place t=0.
+//
+// Stated as its own type rather than taken from *Run so the same computation
+// serves both callers. A run in flight has its shape in the registry; a
+// finished one has only its results directory, and the registry is in memory
+// and forgets every run when the service restarts. See shapeFromConfig.
+type runShape struct {
+	Scenario  string
+	Levers    map[string]string
+	StartedAt time.Time
+}
+
+func (r *Run) shape() runShape {
+	return runShape{Scenario: r.Scenario, Levers: r.Levers, StartedAt: r.StartedAt}
+}
+
 // scenarioDuration is how long this run is expected to last, so the chart can
 // size its x-axis before the data reaches the end.
 //
@@ -82,8 +99,8 @@ const smokeSeconds = 20
 //
 // The shapes are mirrored from the scenarios rather than read back out of them.
 // If a scenario's shape changes, it has to change here too.
-func scenarioDuration(run *Run) float64 {
-	switch run.Scenario {
+func scenarioDuration(shape runShape) float64 {
+	switch shape.Scenario {
 	case "chat":
 		// No ramp: everyone joins, then the room chats for a fixed window.
 		return chatJoinSeconds + chatChatSeconds
@@ -96,16 +113,16 @@ func scenarioDuration(run *Run) float64 {
 		return smokeSeconds
 
 	case "ramp":
-		steps := leverListLength(run, "RAMP_STEPS", defaultRampStepCount)
-		perStep := leverSeconds(run, "STEP_RAMP", defaultStepRampSeconds) +
-			leverSeconds(run, "STEP_HOLD", defaultStepHoldSeconds)
+		steps := leverListLength(shape, "RAMP_STEPS", defaultRampStepCount)
+		perStep := leverSeconds(shape, "STEP_RAMP", defaultStepRampSeconds) +
+			leverSeconds(shape, "STEP_HOLD", defaultStepHoldSeconds)
 		return float64(steps)*perStep + rampFinishSeconds
 
 	default:
 		// browsing and enterprise: ramp up, hold, ramp down.
-		return leverSeconds(run, "RAMP_UP", defaultRampUpSeconds) +
-			leverSeconds(run, "HOLD", defaultHoldSeconds) +
-			leverSeconds(run, "RAMP_DOWN", defaultRampDownSeconds)
+		return leverSeconds(shape, "RAMP_UP", defaultRampUpSeconds) +
+			leverSeconds(shape, "HOLD", defaultHoldSeconds) +
+			leverSeconds(shape, "RAMP_DOWN", defaultRampDownSeconds)
 	}
 }
 
@@ -114,8 +131,8 @@ func scenarioDuration(run *Run) float64 {
 // Falls back to the scenario's own default whenever the lever is absent or
 // unparseable, which is the same value k6 would have used: a lever is only ever
 // present here if the runner's allowlist already accepted its shape.
-func leverSeconds(run *Run, name string, fallback float64) float64 {
-	raw, ok := run.Levers[name]
+func leverSeconds(shape runShape, name string, fallback float64) float64 {
+	raw, ok := shape.Levers[name]
 	if !ok || raw == "" {
 		return fallback
 	}
@@ -129,8 +146,8 @@ func leverSeconds(run *Run, name string, fallback float64) float64 {
 
 // leverListLength counts the entries in a comma-separated lever such as
 // RAMP_STEPS, which decides how many holds a stepped ramp performs.
-func leverListLength(run *Run, name string, fallback int) int {
-	raw, ok := run.Levers[name]
+func leverListLength(shape runShape, name string, fallback int) int {
+	raw, ok := shape.Levers[name]
 	if !ok || raw == "" {
 		return fallback
 	}
@@ -240,29 +257,44 @@ func (reg *Registry) Progress(run *Run) Progress {
 	if run.progress == nil {
 		run.progress = newProgressState()
 	}
-
-	dir := filepath.Join(reg.harnessDir, run.ResultsDir)
-	run.progress.consume(filepath.Join(dir, "metrics.csv"), run.StartedAt.Unix())
-
 	if run.rolling == nil {
 		run.rolling = newRollingState()
 	}
-	run.rolling.consume(filepath.Join(dir, "metrics.json"))
 
-	target := leverFloat(run, "ARRIVAL_RATE")
+	return computeProgress(
+		filepath.Join(reg.harnessDir, run.ResultsDir),
+		run.shape(),
+		run.progress,
+		run.rolling,
+	)
+}
+
+// computeProgress reads whatever the given accumulators have not yet consumed
+// and builds the payload from everything they hold.
+//
+// The accumulators are arguments rather than locals because a run in flight
+// keeps its own across polls, reading only the bytes appended since the last
+// one. A finished run is handed fresh accumulators instead, which read the
+// whole files in a single pass; both then arrive here, so a live payload and a
+// stored one are the same numbers produced by the same code. See writeProgress.
+func computeProgress(dir string, shape runShape, prog *progressState, rolling *rollingState) Progress {
+	prog.consume(filepath.Join(dir, "metrics.csv"), shape.StartedAt.Unix())
+	rolling.consume(filepath.Join(dir, "metrics.json"))
+
+	target := leverFloat(shape, "ARRIVAL_RATE")
 
 	out := Progress{
 		HostCores:       hostCores,
 		TargetRps:       target,
-		Dropped:         run.progress.dropped,
+		Dropped:         prog.dropped,
 		TargetSeries:    nil, // filled in below, once the data's extent is known
-		Rps:             run.rolling.series(),
-		Deliveries:      run.rolling.deliverySeries(),
-		DeliveryLatency: run.rolling.latencySeries(),
+		Rps:             rolling.series(),
+		Deliveries:      rolling.deliverySeries(),
+		DeliveryLatency: rolling.latencySeries(),
 		StepMs:          int(rollingStep / 1e6),
-		DurationS:       scenarioDuration(run),
-		Latency:         run.progress.series(),
-		CPU:             cpuSeries(filepath.Join(dir, "server.csv"), run.StartedAt.Unix()),
+		DurationS:       scenarioDuration(shape),
+		Latency:         prog.series(),
+		CPU:             cpuSeries(filepath.Join(dir, "server.csv"), shape.StartedAt.Unix()),
 	}
 
 	if n := len(out.Rps); n > 0 {
@@ -280,9 +312,9 @@ func (reg *Registry) Progress(run *Run) Progress {
 	// Which target depends on what the run is doing: a request test aims at a
 	// rate you chose, a chat test aims at the deliveries implied by the number
 	// of people present.
-	if leverFloat(run, "PEOPLE") > 0 {
+	if leverFloat(shape, "PEOPLE") > 0 {
 		// Measured demand, not predicted: see rolling.go's neededSeries.
-		out.TargetSeries = run.rolling.neededSeries()
+		out.TargetSeries = rolling.neededSeries()
 	} else if n := len(out.Rps); n > 0 {
 		out.TargetSeries = targetSeries(target, out.Rps[n-1].T)
 	}
@@ -516,8 +548,8 @@ func percentile(values []float64, pct float64) float64 {
 }
 
 // leverFloat reads a numeric lever off a run, or 0 if it was not set.
-func leverFloat(run *Run, name string) float64 {
-	raw, ok := run.Levers[name]
+func leverFloat(shape runShape, name string) float64 {
+	raw, ok := shape.Levers[name]
 	if !ok {
 		return 0
 	}

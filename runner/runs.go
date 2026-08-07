@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -94,7 +95,7 @@ func (reg *Registry) Start(req StartRequest) (*Run, error) {
 	// The stamp names the results directory, and run.sh honours RUN_STAMP — so
 	// the output path is known before the process starts rather than scraped
 	// back out of its logs.
-	stamp := time.Now().Format("20060102-150405")
+	stamp := time.Now().Format(stampLayout)
 	resultsDir := filepath.Join("results", stamp)
 	absResults := filepath.Join(reg.harnessDir, resultsDir)
 
@@ -152,38 +153,63 @@ func (reg *Registry) wait(run *Run, logFile *os.File) {
 	err := run.cmd.Wait()
 	logFile.Close()
 
+	shape, resultsDir, publish := reg.finish(run, err)
+	if !publish {
+		return
+	}
+
+	// Written before publishing rather than after, because publishing is what
+	// imports this run into the dashboard: a payload that landed afterwards
+	// would leave the run imported without its charts until something published
+	// it again. Costs a few seconds re-reading k6's output, on a machine that
+	// has just stopped generating load.
+	if err := writeProgress(resultsDir, shape); err != nil {
+		log.Printf("run %s: writing %s: %v", run.ID, progressFile, err)
+	}
+
+	reg.Publish(run.ID)
+}
+
+// finish records how the process ended, and reports whether it left results
+// worth shipping to the dashboard.
+func (reg *Registry) finish(run *Run, err error) (shape runShape, resultsDir string, publish bool) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 
 	finished := time.Now()
 	run.FinishedAt = &finished
 
+	shape = run.shape()
+	resultsDir = filepath.Join(reg.harnessDir, run.ResultsDir)
+
 	if run.State == StateCanceled {
 		// Already recorded by Cancel; a killed process always reports an error
 		// and it would otherwise overwrite the more accurate state.
-		return
+		return shape, resultsDir, false
 	}
 
 	if err == nil {
 		run.State = StateSucceeded
 		run.ExitCode = 0
-		go reg.Publish(run.ID)
-		return
+		return shape, resultsDir, true
 	}
 
 	run.State = StateFailed
-	if exitErr, ok := err.(*exec.ExitError); ok {
-		run.ExitCode = exitErr.ExitCode()
-		// run.sh exits non-zero when a k6 threshold is breached, which is a
-		// legitimate result rather than a broken run. The distinction is left to
-		// the caller, which has the log.
-		run.Error = fmt.Sprintf("exited with status %d", run.ExitCode)
 
-		// A threshold breach still produced real results, so publish them.
-		go reg.Publish(run.ID)
-	} else {
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok {
 		run.Error = err.Error()
+		return shape, resultsDir, false
 	}
+
+	run.ExitCode = exitErr.ExitCode()
+	// run.sh exits non-zero when a k6 threshold is breached, which is a
+	// legitimate result rather than a broken run. The distinction is left to
+	// the caller, which has the log.
+	run.Error = fmt.Sprintf("exited with status %d", run.ExitCode)
+
+	// A threshold breach still produced real results, so publish them.
+	return shape, resultsDir, true
 }
 
 // Publish ships a finished run's results to the dashboard by executing the
