@@ -293,13 +293,35 @@ verify_env() {
 build_from_ref() {
   local name="$1" ref="$2" rebuild="$3"
 
-  local sha
-  sha=$(on_build_host "$SOURCE_DIR" "$ref" <<'REMOTE'
+  # Resolved on the build host, after fetching, and to a full commit.
+  #
+  # A branch name has to mean the branch as pushed, not whatever that checkout
+  # happened to have when someone last touched it. Building a stale ref would
+  # measure code you believed you had replaced, and report it under the name of
+  # the code you meant — which is the confusion this whole mechanism exists to
+  # end, reintroduced one level down.
+  local resolved
+  resolved=$(on_build_host "$SOURCE_DIR" "$ref" <<'REMOTE'
 set -euo pipefail
 cd "$HOME/$1"
-git rev-parse --short "$2^{commit}"
+ref="$2"
+
+if ! git fetch --quiet --prune origin 2>/dev/null; then
+  echo "cannot reach origin from this machine; refusing to build a possibly stale $ref" >&2
+  exit 2
+fi
+
+# The remote branch wins over a local one of the same name. Anything else — a
+# tag, a commit — resolves as given.
+if git rev-parse --verify --quiet "origin/$ref^{commit}" >/dev/null; then
+  git rev-parse "origin/$ref^{commit}"
+else
+  git rev-parse --verify "$ref^{commit}"
+fi
 REMOTE
-  ) || die "ref '$ref' does not exist in $SOURCE_DIR on $BUILD_HOST"
+  ) || die "could not resolve '$ref' in $SOURCE_DIR on $BUILD_HOST"
+
+  local sha="${resolved:0:7}"
 
   # The source commit is in the tag, so a deployed container names the code it
   # was built from and a results directory inherits that for free.
@@ -320,9 +342,9 @@ REMOTE
   # Checked explicitly rather than left to `set -e`: this runs inside a command
   # substitution, and a build whose failure did not stop the switch went on to
   # deploy a tag that had never been built.
-  if ! on_build_host "$SOURCE_DIR" "$ref" "$registry_tag" "$rebuild" "$REGISTRY_CONTAINER" <<'REMOTE' >&2
+  if ! on_build_host "$SOURCE_DIR" "$resolved" "$registry_tag" "$rebuild" "$REGISTRY_CONTAINER" <<'REMOTE' >&2
 set -euo pipefail
-source_dir="$1"; ref="$2"; tag="$3"; rebuild="${4:-keep}"; registry="$5"
+source_dir="$1"; commit="$2"; tag="$3"; rebuild="${4:-keep}"; registry="$5"
 
 # The registry is brought up on demand and left running. It holds only variant
 # images and answers on loopback.
@@ -339,13 +361,14 @@ fi
 if [ "$rebuild" != "rebuild" ] && docker image inspect "$tag" >/dev/null 2>&1; then
   echo "    $tag already built"
 else
-  echo "    building $tag from $ref (a few minutes)"
+  echo "    building $tag from $commit (a few minutes)"
   cd "$HOME/$source_dir"
 
-  # The context is an archive of the ref, not a checkout: a build can never
-  # pick up an uncommitted edit, and it does not care which branch the source
-  # tree happens to be sitting on.
-  git archive --format=tar "$ref" | docker build -q -t "$tag" - >/dev/null
+  # The context is an archive of one resolved commit, not a checkout: a build
+  # can never pick up an uncommitted edit, does not care which branch the
+  # source tree is sitting on, and cannot drift between resolving the ref and
+  # reading it.
+  git archive --format=tar "$commit" | docker build -q -t "$tag" - >/dev/null
   echo "    built $tag"
 fi
 
