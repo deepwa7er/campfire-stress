@@ -35,6 +35,7 @@ func main() {
 		harness    = flag.String("harness", ".", "path to the campfire-stress checkout")
 		tokenFile  = flag.String("token-file", "", "file holding the shared token (default <harness>/.runner-token)")
 		publishCmd = flag.String("publish-cmd", "", "command run after each finished run, to ship results to the dashboard")
+		rebuild    = flag.Bool("rebuild-progress", false, "rebuild progress.json for the named results directories (default: every run under <harness>/results), then exit")
 	)
 	flag.Parse()
 
@@ -52,6 +53,17 @@ func main() {
 	// wrong directory would otherwise look healthy and then fail every launch.
 	if _, err := os.Stat(filepath.Join(harnessDir, "bin", "run.sh")); err != nil {
 		log.Fatalf("no bin/run.sh under %s — is --harness pointing at the campfire-stress checkout?", harnessDir)
+	}
+
+	// A maintenance pass over results already on disk, not a service: it needs
+	// no token and no listener, and every run it touches has long since
+	// finished. Runs from before progress.json existed have no charts on the
+	// dashboard's historical page until this has been run once.
+	if *rebuild {
+		if err := rebuildProgress(harnessDir, flag.Args()); err != nil {
+			log.Fatalf("rebuilding progress: %v", err)
+		}
+		return
 	}
 
 	path := *tokenFile

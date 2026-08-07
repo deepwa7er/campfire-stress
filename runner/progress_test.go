@@ -59,7 +59,7 @@ func TestScenarioDuration(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got := scenarioDuration(&Run{Scenario: c.scenario, Levers: c.levers})
+			got := scenarioDuration(runShape{Scenario: c.scenario, Levers: c.levers})
 			if got != c.want {
 				t.Errorf("scenarioDuration(%s, %v) = %v, want %v", c.scenario, c.levers, got, c.want)
 			}

@@ -86,3 +86,35 @@ out of the logs.
 State is in memory. Restarting the service forgets the run list, but nothing is
 lost — `results/<id>/` on disk is the durable record, and Readout imports from
 there.
+
+## progress.json
+
+When a run finishes, the same payload `GET /runs/{id}/progress` serves is written
+to `results/<id>/progress.json`, and Readout imports it alongside the CSV.
+
+That file is what lets the dashboard draw the *same* two charts for a finished
+run as it drew while the run was in flight. Until it existed the series lived
+only in this process's memory, so the historical page had to show something else
+entirely, and one run looked like two different runs depending on which page you
+arrived by. The point of the file is that both views are now the same numbers
+from the same code, rather than a second implementation of this arithmetic that
+would have to stay in agreement with it.
+
+It is recomputed from the finished files rather than serialised out of the live
+accumulators, which have only read as far as the last poll, and it is written
+before publishing — publishing is what imports the run, so a payload written
+afterwards would land too late to be picked up.
+
+Runs that finished before this existed have no such file. Rebuild them:
+
+```sh
+../bin/runner --harness .. --rebuild-progress                     # every run
+../bin/runner --harness .. --rebuild-progress results/20260807-115115
+```
+
+Rebuilding reads the run's configuration back out of its `run-config.txt` — the
+scenario, the levers, and the stamp that is also its start time — so it works for
+runs this process never saw. It is deterministic, so it is also how every run
+picks up a change to the arithmetic in `rolling.go`; without it, only runs that
+happen afterwards would. A run with no `metrics.json` (k6's sub-second output)
+cannot be rebuilt at all and is reported as skipped rather than written empty.
