@@ -118,3 +118,36 @@ runs this process never saw. It is deterministic, so it is also how every run
 picks up a change to the arithmetic in `rolling.go`; without it, only runs that
 happen afterwards would. A run with no `metrics.json` (k6's sub-second output)
 cannot be rebuilt at all and is reported as skipped rather than written empty.
+
+## Variants
+
+The dashboard can also switch which build of Campfire the next run measures.
+
+| | |
+|---|---|
+| `GET /variants` | what may be deployed, what is deployed, and whether a switch is running |
+| `POST /variants/{name}/switch` | deploy one of them |
+
+This is the only place the service reaches beyond its own machine, and it is as
+narrow as the rest of it. A caller names a **variant from `variants.json`** and
+nothing else — never an image, a ref, a host or a command — so the worst it can
+do is deploy one of the builds the manifest already describes. The name is
+checked against the manifest before anything runs, and `bin/campfire-variant` is
+executed directly rather than through a shell, so there are two independent
+reasons a name cannot become an argument to something else.
+
+`current` is read off the machine under test on every call rather than
+remembered here, because this service does not own that state: reporting the
+last variant it was *asked* for would be confidently wrong exactly when someone
+has deployed by hand. It reports `variant=unknown` in that case.
+
+Switching is asynchronous — it redeploys a container and may build an image
+first — so `POST` returns `202` and the caller polls `GET /variants` for
+`state`.
+
+Two refusals, and they are the same rule from both sides:
+
+- A switch is refused with `409` while a run is active. It restarts the
+  application under test, so doing it mid-run produces one run that measured two
+  different servers and cannot say which.
+- A run is refused with `409` while a switch is in flight, for the same reason.
