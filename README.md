@@ -426,10 +426,34 @@ bin/campfire-variant switch stock     # deploy one and wait for it
 ```
 
 Variants are declared in `variants.json`: an image or a git ref in
-`once-campfire-perf` to build, plus the environment it runs with. A future
-change to the app is a new branch there and a new entry here. Variants that
+`once-campfire-perf` to build, plus the environment it runs with. Variants that
 differ only in environment share one image, so switching between them takes
 about six seconds; a new build takes a few minutes.
+
+### Making a new variant
+
+The fork lives at [deepwa7er/once-campfire](https://github.com/deepwa7er/once-campfire),
+with `basecamp/once-campfire` as `upstream`. A change to the app is a branch
+there and an entry here:
+
+```sh
+cd ~/code/once-campfire-perf
+git checkout -b variant/my-change    # from main, or from variant/perf-pragma
+# ... make the change, ideally behind an environment flag so one image can
+#     serve both the change and its absence ...
+git commit && git push -u origin variant/my-change
+```
+
+Then add it to `variants.json` and switch to it. **Push before switching**: a
+switch fetches the fork on the build host and builds the ref *as pushed*, so an
+unpushed commit is not what gets measured. A branch that exists only locally
+resolves to whatever the build host already had, which is why the remote branch
+always wins over a local one of the same name — building a stale ref would
+measure code you believed you had replaced and report it under the name of the
+code you meant.
+
+Builds use a `git archive` of one resolved commit rather than a checkout, so an
+uncommitted edit on the build host can never end up inside a measured image.
 
 All variants deploy to the same `once` app and therefore the same `/storage`
 volume, so seeded rooms and minted sessions survive a switch and both sides of
