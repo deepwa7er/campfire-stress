@@ -59,6 +59,11 @@ type Registry struct {
 	order      []string
 	harnessDir string
 	publishCmd string
+
+	// What a variant switch is doing, guarded by the same mutex as the runs —
+	// because whether a switch may start depends on whether a run is active,
+	// and the two must not be read apart. See variants.go.
+	variant VariantState
 }
 
 func NewRegistry(harnessDir, publishCmd string) *Registry {
@@ -70,6 +75,12 @@ func NewRegistry(harnessDir, publishCmd string) *Registry {
 }
 
 var ErrBusy = fmt.Errorf("a load test is already running")
+
+// The application under test is being redeployed. Like ErrBusy this is a
+// conflict rather than a bad request — the caller asked for something
+// reasonable at a moment when it cannot be done — and a UI should render it as
+// "not yet" rather than as a fault.
+var ErrSwitching = fmt.Errorf("the server is being switched")
 
 // Start launches a run.
 //
@@ -90,6 +101,14 @@ func (reg *Registry) Start(req StartRequest) (*Run, error) {
 		if r.Running() {
 			return nil, ErrBusy
 		}
+	}
+
+	// The mirror of SwitchVariant refusing while a run is active. A run started
+	// while the application under test is being redeployed would measure a
+	// container that is restarting underneath it, and would report that as the
+	// variant it was switching to.
+	if reg.variant.State == VariantSwitching {
+		return nil, fmt.Errorf("%w to %q — wait for it to finish", ErrSwitching, reg.variant.Target)
 	}
 
 	// The stamp names the results directory, and run.sh honours RUN_STAMP — so

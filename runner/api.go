@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -34,6 +35,8 @@ func NewAPI(registry *Registry, token string) http.Handler {
 	api.mux.HandleFunc("POST /runs/{id}/cancel", api.cancel)
 	api.mux.HandleFunc("POST /runs/{id}/publish", api.publish)
 	api.mux.HandleFunc("GET /scenarios", api.scenarios)
+	api.mux.HandleFunc("GET /variants", api.variants)
+	api.mux.HandleFunc("POST /variants/{name}/switch", api.switchVariant)
 
 	return api
 }
@@ -85,8 +88,9 @@ func (a *API) start(w http.ResponseWriter, r *http.Request) {
 
 	run, err := a.registry.Start(req)
 	if err != nil {
-		// Busy is a normal condition a UI should render, not a server fault.
-		if errors.Is(err, ErrBusy) {
+		// Busy and mid-switch are normal conditions a UI should render, not
+		// server faults: the request was fine, the moment was not.
+		if errors.Is(err, ErrBusy) || errors.Is(err, ErrSwitching) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
@@ -125,6 +129,72 @@ func (a *API) progress(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, a.registry.Progress(run))
+}
+
+// variants reports what may be deployed, what is deployed, and whether a switch
+// is under way.
+//
+// The deployed variant is read from the machine under test on every call rather
+// than remembered here: this service does not own that state, and reporting the
+// last variant it was asked for would be confidently wrong exactly when someone
+// has deployed by hand.
+func (a *API) variants(w http.ResponseWriter, r *http.Request) {
+	available, err := readVariants(a.registry.harnessDir)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	body := map[string]any{
+		"variants": available,
+		"state":    a.registry.VariantStatus(),
+	}
+
+	// A box that cannot be reached is reported as such rather than failing the
+	// request: the list of variants is still useful, and the caller needs to be
+	// able to say "I could not tell" instead of guessing.
+	if current, err := currentVariant(a.registry.harnessDir); err != nil {
+		body["current_error"] = err.Error()
+	} else {
+		body["current"] = current
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, body)
+}
+
+// switchVariant deploys one of the manifest's variants to the machine under
+// test.
+//
+// The name is checked against variants.json before anything is executed, so a
+// caller chooses from a fixed set exactly as it does with scenarios, and can
+// never name an image, a ref, a host or a command.
+func (a *API) switchVariant(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+
+	known, err := knownVariant(a.registry.harnessDir, name)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !known {
+		writeError(w, http.StatusUnprocessableEntity, fmt.Sprintf("unknown variant %q", name))
+		return
+	}
+
+	if err := a.registry.SwitchVariant(name); err != nil {
+		// Busy is a normal condition a UI should render, not a server fault: a
+		// switch restarts the application under test, so it must not happen
+		// while a run is measuring it.
+		if errors.Is(err, ErrBusy) {
+			writeError(w, http.StatusConflict, "a load test is running — switching now would restart the server under it")
+			return
+		}
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, map[string]any{"state": a.registry.VariantStatus()})
 }
 
 // publish re-ships a finished run's results. Runs publish themselves on
