@@ -1,0 +1,64 @@
+{
+  "_comment": [
+    "Server-side variants of Campfire that a run can be measured against.",
+    "Switch between them with bin/campfire-variant, which deploys the named",
+    "variant to the performance instance and records what it did. Every run then",
+    "stamps the variant it measured into its run-config.txt, so a results",
+    "directory says what server produced it rather than leaving it to be",
+    "reconstructed from container timestamps afterwards.",
+    "",
+    "All variants share one /storage volume, so seeded rooms and minted sessions",
+    "survive a switch and both sides of a comparison see the same data.",
+    "",
+    "A future change to the app is a new branch in once-campfire-perf plus an",
+    "entry here. Changes that are only environment flags need no rebuild at all:",
+    "pragmas and tuned are the same image.",
+    "",
+    "Every variant states every flag, including the ones it wants off. Leaving a",
+    "flag out would make the result depend on what the previous variant set,",
+    "which is how a 'stock' baseline quietly measures someone else's change."
+  ],
+
+  "_common_env": {
+    "_comment": [
+      "Applied to every variant, because `once update --env` REPLACES an app's",
+      "environment rather than adding to it: anything not restated here is lost",
+      "on the next switch.",
+      "",
+      "RAILS_ENV is the one that matters and the one that bit. Dropping it",
+      "silently moved the app onto storage/db/production.sqlite3 -- a different,",
+      "unseeded database -- and the pragmas under `performance:` in",
+      "database.yml stopped applying. The instance still answered, so the only",
+      "symptom was a session probe failing; a comparison run in that state would",
+      "have looked fine and meant nothing."
+    ],
+    "RAILS_ENV": "performance"
+  },
+
+  "stock": {
+    "description": "Campfire as it ships. The baseline every measurement is against.",
+    "image": "ghcr.io/basecamp/once-campfire@sha256:0c50e967c317e2863dbcd16e513f6b814db80d945c487ac047b432b24c29b74b",
+    "env": {
+      "CAMPFIRE_BATCH_UNREAD": "0",
+      "CAMPFIRE_COALESCE_BROADCAST": "0"
+    }
+  },
+
+  "pragmas": {
+    "description": "Stock code, SQLite pragmas widened: 64MB page cache (stock 8MB), 4x checkpoint window, 5s busy timeout. Settings only — both application flags are off.",
+    "build_ref": "variant/perf-pragma",
+    "env": {
+      "CAMPFIRE_BATCH_UNREAD": "0",
+      "CAMPFIRE_COALESCE_BROADCAST": "0"
+    }
+  },
+
+  "tuned": {
+    "description": "The pragmas plus both application changes: unread UPDATEs debounced to 5s, and one broadcast per room instead of one per member. This is what ran from 2026-08-05 20:18.",
+    "build_ref": "variant/perf-pragma",
+    "env": {
+      "CAMPFIRE_BATCH_UNREAD": "1",
+      "CAMPFIRE_COALESCE_BROADCAST": "1"
+    }
+  }
+}

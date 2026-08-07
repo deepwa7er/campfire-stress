@@ -1,0 +1,429 @@
+#!/usr/bin/env bash
+#
+# Switches the performance instance between server-side variants of Campfire, so
+# the same load test can be run against stock and against a change.
+#
+#   bin/campfire-variant list              what variants exist
+#   bin/campfire-variant status            what is running right now
+#   bin/campfire-variant switch tuned      deploy a variant and wait for it
+#   bin/campfire-variant switch tuned --rebuild
+#
+# WHY THIS EXISTS:
+#
+# A measured difference is only evidence if you can say what produced it. The
+# performance instance was swapped to a modified build by hand on 2026-08-05,
+# and nothing recorded that: identifying it afterwards meant reading container
+# creation timestamps and diffing an uncommitted working tree against an image
+# tag. Variants are declared in variants.json, deployed from here, and stamped
+# into every run's run-config.txt by bin/run.sh.
+#
+# WHAT A SWITCH PRESERVES:
+#
+# All variants are deployed to the same `once` app, which means the same
+# /storage volume: seeded rooms, minted sessions and message history survive a
+# switch, so both sides of a comparison see the same database. What a switch
+# does NOT preserve is warmth — the container restarts, so its page cache starts
+# empty. Give the app a warm-up run before the one you intend to keep.
+#
+# AUTO-UPDATE IS TURNED OFF on every deploy this makes. `once` updates apps in
+# the background by default, and an image that changes under a measurement makes
+# the measurement worthless.
+
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+# The machine with Docker, the source checkout, and the instance under test.
+# Always an SSH alias, never a raw IP: see ~/.claude/MACHINES.md.
+BUILD_HOST="${CAMPFIRE_BUILD_HOST:-laptop}"
+
+# Where the fork lives on that machine. Variants are built from a git ref in
+# this repository, never from its working tree, so an experiment can always be
+# rebuilt from source.
+SOURCE_DIR="${CAMPFIRE_SOURCE_DIR:-code/once-campfire-perf}"
+
+# The `once` app to deploy to, named by its host — this is also the URL the
+# harness points at, and it is what ties a variant to the volume it runs on.
+APP_HOST="${CAMPFIRE_APP_HOST:-100.100.110.47}"
+
+MANIFEST="variants.json"
+
+# A registry on the build host, holding the images built from this repo's
+# variants. It exists because `once` always pulls the image it is handed and
+# has no option to use a locally built one, so a variant has to be pullable
+# from somewhere. Loopback only — Docker exempts localhost from HTTPS, so there
+# are no certificates to manage and nothing is exposed off the box.
+REGISTRY="${CAMPFIRE_REGISTRY:-localhost:5000/campfire}"
+REGISTRY_CONTAINER="campfire-variant-registry"
+
+# Written on the build host by a switch, read back by `status` and by
+# bin/run.sh. Only ever a record of intent: what is actually running is read
+# from Docker, and the two are compared rather than assumed to agree.
+MARKER=".campfire-variant"
+
+HEALTH_TIMEOUT_SECONDS=120
+
+usage() {
+  sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+  exit "${1:-0}"
+}
+
+die() {
+  echo "campfire-variant: $*" >&2
+  exit 1
+}
+
+require_manifest() {
+  [ -f "$MANIFEST" ] || die "no $MANIFEST in $(pwd)"
+  command -v jq >/dev/null || die "jq is required"
+}
+
+variant_names() {
+  jq -r 'to_entries[] | select(.key | startswith("_") | not) | .key' "$MANIFEST"
+}
+
+variant_field() {
+  jq -r --arg name "$1" --arg field "$2" '.[$name][$field] // empty' "$MANIFEST"
+}
+
+# A variant's full environment: the common set with the variant's own on top.
+#
+# Merged rather than layered by the deploy, because `once update --env` replaces
+# an app's environment wholesale. Anything not restated on a switch is gone, and
+# the one that matters most — RAILS_ENV — decides which database is measured.
+variant_env() {
+  jq --arg name "$1" '(._common_env // {}) * (.[$name].env // {}) | del(._comment)' "$MANIFEST"
+}
+
+# As `--env K=V` arguments, in a stable order so two switches to the same
+# variant produce the same deployment.
+variant_env_args() {
+  variant_env "$1" | jq -r 'to_entries | sort_by(.key)[] | "--env\n\(.key)=\(.value)"'
+}
+
+variant_env_summary() {
+  variant_env "$1" | jq -r 'to_entries | sort_by(.key) | map("\(.key)=\(.value)") | join(",")'
+}
+
+# Every variable any variant sets. What a switch is answerable for: these are
+# read back off the running container and compared with what was asked for.
+managed_keys() {
+  jq -r '[(._common_env // {} | keys[]), (to_entries[] | select(.key | startswith("_") | not) | .value.env // {} | keys[])]
+         | unique | del(.[] | select(. == "_comment")) | join(",")' "$MANIFEST"
+}
+
+assert_known() {
+  variant_names | grep -qx "$1" || die "unknown variant '$1' (have: $(variant_names | tr '\n' ' '))"
+}
+
+# Everything that runs on the build host goes through here: one ssh, a script on
+# stdin, arguments passed positionally. The login shell there is fish, so bash
+# is named explicitly rather than relying on what the shell would do with this.
+on_build_host() {
+  ssh "$BUILD_HOST" bash -s -- "$@"
+}
+
+cmd_list() {
+  require_manifest
+
+  local name
+  for name in $(variant_names); do
+    printf '%-10s %s\n' "$name" "$(variant_field "$name" description)"
+
+    local image build_ref env
+    image=$(variant_field "$name" image)
+    build_ref=$(variant_field "$name" build_ref)
+    env=$(variant_env_summary "$name")
+
+    [ -n "$image" ] && printf '%-10s   image: %s\n' "" "$image"
+    [ -n "$build_ref" ] && printf '%-10s   built from: %s\n' "" "$build_ref"
+    [ -n "$env" ] && printf '%-10s   env: %s\n' "" "$env"
+    echo
+  done
+}
+
+# What is actually deployed, read from Docker rather than from the marker.
+#
+# Prints four lines — variant, image, digest, flags — or exits non-zero if no
+# container is serving this app. Kept to one ssh because bin/run.sh calls it at
+# the start of every run.
+cmd_status() {
+  require_manifest
+
+  on_build_host "$APP_HOST" "$MARKER" "$(managed_keys)" <<'REMOTE'
+set -euo pipefail
+app_host="$1"
+marker="$2"
+managed_keys="$3"
+
+# The container serving this app, found by the label `once` writes rather than
+# by name: the name carries a random suffix that changes on every deploy.
+container=""
+for name in $(docker ps --format '{{.Names}}'); do
+  label=$(docker inspect "$name" --format '{{index .Config.Labels "once"}}' 2>/dev/null || true)
+  case "$label" in
+    *"\"host\":\"$app_host\""*) container="$name"; break ;;
+  esac
+done
+
+if [ -z "$container" ]; then
+  echo "error=no container is serving $app_host"
+  exit 1
+fi
+
+image=$(docker inspect "$container" --format '{{.Config.Image}}')
+digest=$(docker inspect "$container" --format '{{index .Image}}')
+started=$(docker inspect "$container" --format '{{.State.StartedAt}}')
+
+# Only the variables a variant is answerable for. Every other one is either a
+# secret or identical across variants, and neither belongs in a results
+# directory. A variable a variant should have set but did not reads as <unset>
+# rather than being silently absent — that distinction is the whole point, since
+# a dropped RAILS_ENV moves the app to another database without failing.
+env_dump=$(docker inspect "$container" --format '{{range .Config.Env}}{{println .}}{{end}}')
+env_line=""
+IFS=',' read -ra keys <<< "$managed_keys"
+for key in "${keys[@]}"; do
+  value=$(printf '%s\n' "$env_dump" | grep -E "^${key}=" | head -1 | cut -d= -f2-)
+  [ -z "$value" ] && value="<unset>"
+  env_line="${env_line}${env_line:+,}${key}=${value}"
+done
+
+recorded=""
+recorded_image=""
+if [ -f "$HOME/$marker" ]; then
+  recorded=$(jq -r '.variant // empty' "$HOME/$marker")
+  recorded_image=$(jq -r '.image // empty' "$HOME/$marker")
+fi
+
+# The marker says what was deployed; Docker says what is running. They disagree
+# when someone deployed by hand, and a run measured then must not claim to be a
+# variant it is not.
+variant="$recorded"
+if [ -z "$recorded" ] || [ "$recorded_image" != "$image" ]; then
+  variant="unknown"
+fi
+
+echo "variant=$variant"
+echo "image=$image"
+echo "digest=$digest"
+echo "env=$env_line"
+echo "started=$started"
+[ "$variant" = "unknown" ] && echo "warning=running image does not match the recorded variant"
+exit 0
+REMOTE
+}
+
+cmd_switch() {
+  local name="${1:-}"
+  # A word rather than a flag, and never empty: ssh builds one command string
+  # out of its arguments, so a trailing empty argument simply disappears and
+  # the remote script sees one fewer parameter than it was passed.
+  local rebuild="keep"
+  [ "${2:-}" = "--rebuild" ] && rebuild="rebuild"
+
+  [ -n "$name" ] || usage 1
+  require_manifest
+  assert_known "$name"
+
+  # A switch restarts the server. Doing that under load does not produce a
+  # comparison, it produces two half-measured runs.
+  if pgrep -x k6 >/dev/null 2>&1; then
+    die "k6 is running — a switch mid-run would corrupt both sides of the comparison"
+  fi
+
+  local image build_ref
+  image=$(variant_field "$name" image)
+  build_ref=$(variant_field "$name" build_ref)
+
+  if [ -z "$image" ] && [ -z "$build_ref" ]; then
+    die "variant '$name' declares neither an image nor a build_ref"
+  fi
+
+  local env_args=()
+  while IFS= read -r line; do
+    [ -n "$line" ] && env_args+=("$line")
+  done < <(variant_env_args "$name")
+
+  echo "==> switching $APP_HOST to '$name'"
+  echo "    $(variant_field "$name" description)"
+
+  local built_image
+  if [ -n "$build_ref" ]; then
+    built_image=$(build_from_ref "$name" "$build_ref" "$rebuild")
+  else
+    built_image="$image"
+  fi
+
+  echo "==> deploying $built_image"
+  deploy "$name" "$built_image" "${env_args[@]}"
+
+  echo "==> waiting for the app to answer"
+  await_health
+
+  # An app that answers is not the same as an app running what was asked for.
+  # `once update --env` replaces the environment wholesale, so a variable this
+  # deploy forgot to restate is simply gone — and the app still starts, still
+  # answers, and quietly measures something else.
+  verify_env "$name"
+
+  echo "==> now running:"
+  cmd_status | sed 's/^/    /'
+}
+
+verify_env() {
+  local name="$1" expected actual
+
+  expected=$(variant_env_summary "$name")
+  actual=$(cmd_status | sed -n 's/^env=//p')
+
+  if [ "$expected" != "$actual" ]; then
+    die "deployed environment does not match variant '$name'
+     asked for: $expected
+     running:   $actual
+   The app is up but is not the variant you asked for — do not measure it."
+  fi
+}
+
+# Builds the image for a ref, and returns the tag it built.
+#
+# The context is a git archive of the ref rather than a checkout, so a build
+# never depends on which branch the source tree happens to be on, and an
+# uncommitted edit can never end up inside a measured image.
+build_from_ref() {
+  local name="$1" ref="$2" rebuild="$3"
+
+  local sha
+  sha=$(on_build_host "$SOURCE_DIR" "$ref" <<'REMOTE'
+set -euo pipefail
+cd "$HOME/$1"
+git rev-parse --short "$2^{commit}"
+REMOTE
+  ) || die "ref '$ref' does not exist in $SOURCE_DIR on $BUILD_HOST"
+
+  # The source commit is in the tag, so a deployed container names the code it
+  # was built from and a results directory inherits that for free.
+  local tag="campfire:${name}-${sha}"
+
+  # Deployed through a registry on the build host, because `once` always pulls
+  # the image it is given and cannot be told to use a local one — a locally
+  # built tag fails as "pull access denied for campfire" from Docker Hub. The
+  # registry listens on loopback only, and Docker exempts localhost from its
+  # HTTPS requirement, so this needs no certificates.
+  #
+  # Tagged by source commit rather than by variant name, because an image is a
+  # function of the source alone: variants that differ only in environment —
+  # pragmas and tuned do — share one build, and switching between them costs a
+  # restart rather than a rebuild.
+  local registry_tag="${REGISTRY}:${sha}"
+
+  # Checked explicitly rather than left to `set -e`: this runs inside a command
+  # substitution, and a build whose failure did not stop the switch went on to
+  # deploy a tag that had never been built.
+  if ! on_build_host "$SOURCE_DIR" "$ref" "$registry_tag" "$rebuild" "$REGISTRY_CONTAINER" <<'REMOTE' >&2
+set -euo pipefail
+source_dir="$1"; ref="$2"; tag="$3"; rebuild="${4:-keep}"; registry="$5"
+
+# The registry is brought up on demand and left running. It holds only variant
+# images and answers on loopback.
+if ! docker ps --format '{{.Names}}' | grep -qx "$registry"; then
+  echo "    starting the variant image registry"
+  docker rm -f "$registry" >/dev/null 2>&1 || true
+  docker run -d --name "$registry" --restart unless-stopped \
+    -p 127.0.0.1:5000:5000 \
+    -v "${registry}-data:/var/lib/registry" \
+    registry:2 >/dev/null
+  sleep 2
+fi
+
+if [ "$rebuild" != "rebuild" ] && docker image inspect "$tag" >/dev/null 2>&1; then
+  echo "    $tag already built"
+else
+  echo "    building $tag from $ref (a few minutes)"
+  cd "$HOME/$source_dir"
+
+  # The context is an archive of the ref, not a checkout: a build can never
+  # pick up an uncommitted edit, and it does not care which branch the source
+  # tree happens to be sitting on.
+  git archive --format=tar "$ref" | docker build -q -t "$tag" - >/dev/null
+  echo "    built $tag"
+fi
+
+# Pushed every time, not only after a build: the registry can be pruned or
+# recreated independently of the image cache, and a deploy that pulls a tag
+# the registry never received fails at the worst moment.
+docker push -q "$tag" >/dev/null
+REMOTE
+  then
+    die "building $registry_tag from $ref failed on $BUILD_HOST"
+  fi
+
+  echo "$registry_tag"
+}
+
+deploy() {
+  local name="$1" image="$2"
+  shift 2
+
+  on_build_host "$APP_HOST" "$MARKER" "$name" "$image" "$@" <<'REMOTE'
+set -euo pipefail
+app_host="$1"; marker="$2"; variant="$3"; image="$4"
+shift 4
+
+# `once deploy` installs an app and refuses a hostname already in use; changing
+# the image of one that exists is `once update`. Both paths are here so this
+# works whether or not the app has been installed before -- the app record and
+# its /storage volume are keyed by hostname, which is what makes a switch keep
+# the seeded rooms and minted sessions rather than starting from an empty
+# database.
+#
+# --auto-update=false on purpose: `once` refreshes images in the background, and
+# an image that changes under a measurement makes the measurement worthless.
+if once list 2>/dev/null | grep -qF "$app_host"; then
+  once update "$app_host" \
+    --image "$image" \
+    --disable-tls \
+    --auto-update=false \
+    "$@"
+else
+  once deploy "$image" \
+    --host "$app_host" \
+    --disable-tls \
+    --auto-update=false \
+    "$@"
+fi
+
+# The record of intent, compared against Docker by `status` rather than trusted.
+cat > "$HOME/$marker" <<JSON
+{
+  "variant": "$variant",
+  "image": "$image",
+  "host": "$app_host",
+  "deployed_at": "$(date -Iseconds)"
+}
+JSON
+REMOTE
+}
+
+await_health() {
+  local deadline=$((SECONDS + HEALTH_TIMEOUT_SECONDS))
+
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    # Any answer at all means the app is up: / redirects to the login page when
+    # signed out, which is a 302 rather than a 200.
+    if curl -fsS -o /dev/null --max-time 5 "http://${APP_HOST}/" 2>/dev/null; then
+      return 0
+    fi
+    sleep 2
+  done
+
+  die "app did not answer within ${HEALTH_TIMEOUT_SECONDS}s — check 'once list' on $BUILD_HOST"
+}
+
+case "${1:-}" in
+  list)   cmd_list ;;
+  status) cmd_status ;;
+  switch) shift; cmd_switch "$@" ;;
+  -h|--help|"") usage ;;
+  *) die "unknown command '$1' (try --help)" ;;
+esac

@@ -28,6 +28,37 @@ echo "==> scenario: $SCENARIO"
 echo "==> results:  $OUTDIR"
 echo "==> target:   ${CAMPFIRE_URL:-http://100.100.110.47}"
 
+# Which server produced these numbers.
+#
+# Read from the box rather than declared here, and reported as `unknown` when it
+# cannot be read. The performance instance was swapped to a modified build by
+# hand once, with nothing recording it, and working out afterwards which runs
+# measured which build meant reading container creation timestamps against an
+# uncommitted working tree. A results directory that cannot name its server is
+# not evidence about that server.
+#
+# Set CAMPFIRE_VARIANT_PROBE=0 for a target that is not the variant-managed
+# instance; the probe is skipped rather than reporting a variant it invented.
+probe_variant() {
+  if [ "${CAMPFIRE_VARIANT_PROBE:-1}" != "1" ]; then
+    echo "variant=not-probed"
+    return
+  fi
+
+  local status
+  if ! status=$(bin/campfire-variant status 2>/dev/null); then
+    echo "variant=unknown"
+    return
+  fi
+
+  printf '%s\n' "$status" \
+    | grep -E '^(variant|image|digest|env)=' \
+    | sed 's/^image=/server_image=/; s/^digest=/server_digest=/; s/^env=/server_env=/'
+}
+
+VARIANT_LINES=$(probe_variant)
+echo "==> server:   $(printf '%s' "$VARIANT_LINES" | tr '\n' ' ')"
+
 # Record what produced these numbers. A results directory that cannot be tied
 # back to a configuration is not evidence of anything.
 {
@@ -36,6 +67,7 @@ echo "==> target:   ${CAMPFIRE_URL:-http://100.100.110.47}"
   echo "target=${CAMPFIRE_URL:-http://100.100.110.47}"
   echo "generator=$(hostname)"
   echo "k6=$(k6 version 2>/dev/null | head -1)"
+  printf '%s\n' "$VARIANT_LINES"
   for v in VUS USER_POOL SESSION_SECONDS RAMP_UP HOLD RAMP_DOWN \
            HOT_ROOM_SHARE HOT_ROOM_ID ROOM_SIZE \
            ARRIVAL_RATE ARRIVAL_DURATION SUBSCRIBERS \

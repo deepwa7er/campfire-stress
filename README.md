@@ -411,3 +411,45 @@ with a turbo-stream; without it Rails' format negotiation returns 406.
 **`RoomMessagesChannel` needs a signed stream name** minted server-side and
 embedded in the room page. It cannot be constructed client-side — by design — so
 the harness scrapes it exactly as a browser does.
+
+## Switching what you are measuring
+
+Load tests measure a server, and a results directory that cannot name that
+server is not evidence about it. `bin/campfire-variant` deploys a named variant
+of Campfire to the performance instance, and `bin/run.sh` stamps whatever is
+actually running into every run's `run-config.txt`.
+
+```sh
+bin/campfire-variant list             # what variants exist
+bin/campfire-variant status           # what is running right now
+bin/campfire-variant switch stock     # deploy one and wait for it
+```
+
+Variants are declared in `variants.json`: an image or a git ref in
+`once-campfire-perf` to build, plus the environment it runs with. A future
+change to the app is a new branch there and a new entry here. Variants that
+differ only in environment share one image, so switching between them takes
+about six seconds; a new build takes a few minutes.
+
+All variants deploy to the same `once` app and therefore the same `/storage`
+volume, so seeded rooms and minted sessions survive a switch and both sides of
+a comparison see the same database. What a switch does not preserve is warmth:
+the container restarts with an empty page cache, so give the app a warm-up run
+before the one you intend to keep.
+
+Two things this is careful about, both learned the hard way:
+
+- **Every variant states every variable it needs**, including `RAILS_ENV`.
+  `once update --env` replaces an app's environment rather than adding to it, so
+  a variable left unstated is simply gone — and losing `RAILS_ENV=performance`
+  moves the app onto a different, unseeded database while it carries on
+  answering normally. A switch verifies what it got and refuses to report
+  success otherwise.
+- **A run never guesses.** The variant is read off the running container, and a
+  run that cannot establish it records `unknown` rather than the name it
+  expected.
+
+Comparisons should **interleave** — stock, tuned, stock, tuned at each load
+level — rather than running all of one side and then the other. Results on this
+hardware drift over a session and recover overnight, so a block design would
+attribute that drift to the change.
