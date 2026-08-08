@@ -26,6 +26,13 @@
 # finished company: the marker it reads is written only after a seed completes,
 # so a seed that died halfway reads as unseeded rather than as whatever size it
 # was aiming for. That is what stops a run measuring a half-built database.
+#
+# "Completes" includes the sessions. The marker is written HERE, after minting
+# and after checking that a session exists for every employee — not by the Ruby
+# that builds the rooms, which used to write it three seconds before the
+# sessions were made. A company nobody can log into is not a finished company,
+# and a marker written before the last step certifies work that has not
+# happened yet.
 
 set -euo pipefail
 
@@ -111,5 +118,19 @@ echo "==> wrote $OUT"
 # logged into, and every run would fail its session probe.
 echo "==> minting a session for every employee"
 SESSION_COUNT="$EMPLOYEES" bin/mint-sessions.sh
+
+# Counted rather than assumed. A short pool does not fail a run, it makes
+# virtual users share identities — which is how a 2,000-employee run measured
+# 1,000 employees being used twice each and reported it as 2,000.
+MINTED=$(python3 -c "import json; print(len(json.load(open('sessions.json'))))")
+if [ "$MINTED" -ne "$EMPLOYEES" ]; then
+  echo "error: minted $MINTED sessions for a company of $EMPLOYEES — refusing to mark it ready" >&2
+  exit 1
+fi
+
+# The marker, last, and nothing after it. Written from the manifest the seed
+# printed, into the container, because that is where --check reads it from.
+echo "==> recording a company of $EMPLOYEES as ready"
+ssh "$HOST" "docker exec -i $CONTAINER sh -c 'cat > $MARKER'" < "$OUT"
 
 echo "==> a company of $EMPLOYEES is ready"

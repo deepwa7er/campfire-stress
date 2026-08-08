@@ -209,9 +209,46 @@ func (reg *Registry) conduct(run *Run, scenarioPath string, env map[string]strin
 		}
 	}
 
+	// Checked even when seeding was skipped, because the two halves of a
+	// company live in different places: the rooms are in the database on the
+	// machine under test, the identities are in a file on this one. A marker
+	// saying 300 with a session file holding 100 is not a 300-person company,
+	// and k6 would not fail on it — it would quietly run three virtual users
+	// per employee and report the number that was asked for.
+	if err := reg.checkIdentities(run); err != nil {
+		reg.failBeforeStarting(run, err)
+		return
+	}
+
 	if err := reg.launch(run, scenarioPath, env); err != nil {
 		reg.failBeforeStarting(run, fmt.Errorf("starting run.sh: %w", err))
 	}
+}
+
+// checkIdentities refuses a run whose company has fewer minted sessions than it
+// has employees.
+func (reg *Registry) checkIdentities(run *Run) error {
+	if run.Employees == 0 {
+		return nil
+	}
+
+	data, err := os.ReadFile(filepath.Join(reg.harnessDir, "sessions.json"))
+	if err != nil {
+		return fmt.Errorf("reading the session pool: %w", err)
+	}
+
+	var sessions []json.RawMessage
+	if err := json.Unmarshal(data, &sessions); err != nil {
+		return fmt.Errorf("the session pool is not JSON: %w", err)
+	}
+
+	if len(sessions) < run.Employees {
+		return fmt.Errorf(
+			"the session pool holds %d identities but this run needs %d — "+
+				"virtual users would share employees and the run would not be the company it says it is",
+			len(sessions), run.Employees)
+	}
+	return nil
 }
 
 // seedCompany builds the company this run needs, when the one in the database

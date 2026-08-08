@@ -204,3 +204,60 @@ func writeFakeSeedScript(t *testing.T, dir, checkOutput string) {
 		t.Fatal(err)
 	}
 }
+
+// A company's two halves live in different places: the rooms are in the
+// database on the machine under test, the identities are in a file on this one.
+// A marker saying 300 beside a session pool of 100 is not a 300-person company,
+// and k6 would not complain — it would run three virtual users per employee and
+// report the number that was asked for. That is how a 2,000-employee run came
+// to measure 1,000 people used twice each.
+func TestARunNeedsAnIdentityPerEmployee(t *testing.T) {
+	dir := t.TempDir()
+	writeSessionPool(t, dir, 100)
+
+	reg := NewRegistry(dir, "")
+	err := reg.checkIdentities(&Run{ID: "20260101-000000", Employees: 300})
+
+	if err == nil {
+		t.Fatal("expected a run of 300 against 100 identities to be refused")
+	}
+	if !strings.Contains(err.Error(), "100") || !strings.Contains(err.Error(), "300") {
+		t.Errorf("error should name both numbers, got: %v", err)
+	}
+}
+
+func TestEnoughIdentitiesIsFine(t *testing.T) {
+	dir := t.TempDir()
+	writeSessionPool(t, dir, 300)
+
+	reg := NewRegistry(dir, "")
+	if err := reg.checkIdentities(&Run{ID: "20260101-000001", Employees: 300}); err != nil {
+		t.Errorf("300 identities for 300 employees should pass, got: %v", err)
+	}
+}
+
+// smoke asks for no company, so it needs no identities and must not be blocked
+// by a session pool that happens to be small or missing.
+func TestAScenarioWithNoCompanyNeedsNoIdentities(t *testing.T) {
+	reg := NewRegistry(t.TempDir(), "")
+
+	if err := reg.checkIdentities(&Run{ID: "20260101-000002", Employees: 0}); err != nil {
+		t.Errorf("a run with no company should not need a session pool, got: %v", err)
+	}
+}
+
+func writeSessionPool(t *testing.T, dir string, count int) {
+	t.Helper()
+
+	sessions := make([]map[string]any, count)
+	for i := range sessions {
+		sessions[i] = map[string]any{"user_id": i + 1, "cookie": "x"}
+	}
+	body, err := json.Marshal(sessions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sessions.json"), body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
