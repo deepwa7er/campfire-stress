@@ -175,3 +175,80 @@ func TestSwitchIsRefusedWhileAnotherSwitchRuns(t *testing.T) {
 		t.Errorf("target = %q, want tuned", got.Target)
 	}
 }
+
+// What a switch is doing, while it is doing it. A switch is a build, a push, a
+// redeploy and a health check, and the build alone can take minutes — so
+// "switching…" on its own leaves a watcher unable to tell working from hung.
+func TestASwitchReportsWhatItIsDoing(t *testing.T) {
+	reg := NewRegistry(t.TempDir(), "")
+	reg.variant = VariantState{State: VariantSwitching, Target: "tuned"}
+	narrator := &switchNarrator{registry: reg}
+
+	narrator.Write([]byte("==> switching 100.100.110.47 to 'tuned'\n" +
+		"==> building the image from 6d2cf0a (a few minutes)\n"))
+
+	if got := reg.VariantStatus().Step; got != "building the image from 6d2cf0a (a few minutes)" {
+		t.Errorf("step = %q, want the build line", got)
+	}
+
+	// Output does not arrive on line boundaries. Half a line is not a step.
+	narrator.Write([]byte("==> deploy"))
+	if got := reg.VariantStatus().Step; got != "building the image from 6d2cf0a (a few minutes)" {
+		t.Errorf("step = %q; a partial line must not be reported", got)
+	}
+
+	narrator.Write([]byte("ing localhost:5000/campfire:6d2cf0a\n"))
+	if got := reg.VariantStatus().Step; got != "deploying localhost:5000/campfire:6d2cf0a" {
+		t.Errorf("step = %q, want the line completed by the second write", got)
+	}
+}
+
+// The last thing a finished switch printed is not what is happening now.
+func TestStepsAreIgnoredOnceTheSwitchIsOver(t *testing.T) {
+	reg := NewRegistry(t.TempDir(), "")
+	reg.variant = VariantState{State: VariantIdle, Target: "tuned"}
+
+	(&switchNarrator{registry: reg}).Write([]byte("==> now running:\n"))
+
+	if got := reg.VariantStatus().Step; got != "" {
+		t.Errorf("step = %q, want none once the switch is idle", got)
+	}
+}
+
+// A failure is almost always a sentence from ssh, once or docker, and "failed"
+// with no cause is not worth reporting.
+func TestTheOutputIsKeptForAFailureMessage(t *testing.T) {
+	reg := NewRegistry(t.TempDir(), "")
+	reg.variant = VariantState{State: VariantSwitching}
+	narrator := &switchNarrator{registry: reg}
+
+	narrator.Write([]byte("==> deploying\nError: hostname already in use\n"))
+
+	if !strings.Contains(narrator.tail(), "hostname already in use") {
+		t.Errorf("tail = %q, want the error in it", narrator.tail())
+	}
+}
+
+// Everything a switch drives writes to these streams: docker, once, and the
+// remote login shell — which on the build host greets every ssh with an error
+// about a missing profile file. Taking simply the last line reported that
+// greeting as the step, which is how this was found.
+func TestOnlyTheScriptsOwnPhasesBecomeSteps(t *testing.T) {
+	reg := NewRegistry(t.TempDir(), "")
+	reg.variant = VariantState{State: VariantSwitching, Target: "tuned"}
+	narrator := &switchNarrator{registry: reg}
+
+	narrator.Write([]byte("==> deploying localhost:5000/campfire:6d2cf0a\n"))
+	narrator.Write([]byte("source: Error encountered while sourcing file \"~/.deno/env.fish\"\n"))
+	narrator.Write([]byte("source: No such file or directory\n"))
+	narrator.Write([]byte("Updating 100.100.110.47: done\n"))
+
+	if got := reg.VariantStatus().Step; got != "deploying localhost:5000/campfire:6d2cf0a" {
+		t.Errorf("step = %q, want the last phase the script announced", got)
+	}
+
+	// Noise still belongs in the failure message, where it may be the cause.
+	if !strings.Contains(narrator.tail(), "No such file or directory") {
+		t.Error("output that is not a phase must still be kept for a failure")
+	}
+}

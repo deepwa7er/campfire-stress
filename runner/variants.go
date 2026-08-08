@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 )
 
 // Server-side variants: which build of the application under test is deployed.
@@ -44,6 +46,18 @@ type VariantState struct {
 	State  string `json:"state"` // "idle" | "switching" | "failed"
 	Target string `json:"target,omitempty"`
 	Error  string `json:"error,omitempty"`
+
+	// What the switch is doing right now: the last line bin/campfire-variant
+	// printed. A switch is a build, a push, a redeploy and a health check, and
+	// the first of those can take minutes — so "switching…" on its own leaves a
+	// watcher unable to tell working from hung.
+	Step string `json:"step,omitempty"`
+
+	// When it began, so a watcher can see it is still moving, and when it
+	// ended, so a page can confirm it landed rather than only stopping saying
+	// anything. Both survive into the idle state that follows.
+	StartedAt  *time.Time `json:"started_at,omitempty"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
 }
 
 const (
@@ -167,7 +181,8 @@ func (reg *Registry) SwitchVariant(name string) error {
 		return fmt.Errorf("a switch to %q is already in progress", reg.variant.Target)
 	}
 
-	reg.variant = VariantState{State: VariantSwitching, Target: name}
+	startedAt := time.Now()
+	reg.variant = VariantState{State: VariantSwitching, Target: name, StartedAt: &startedAt}
 	dir := reg.harnessDir
 	reg.mu.Unlock()
 
@@ -176,7 +191,17 @@ func (reg *Registry) SwitchVariant(name string) error {
 		// check, there is no interpreter for a name to escape into.
 		cmd := exec.Command(filepath.Join("bin", "campfire-variant"), "switch", name)
 		cmd.Dir = dir
-		output, err := cmd.CombinedOutput()
+
+		// Read as it runs rather than collected at the end, so the step a
+		// watcher sees is the one happening now. Both streams go to the same
+		// place: the script narrates itself on stdout and the tools it drives
+		// complain on stderr, and a watcher wants whichever came last.
+		narrator := &switchNarrator{registry: reg}
+		cmd.Stdout = narrator
+		cmd.Stderr = narrator
+
+		err := cmd.Run()
+		finishedAt := time.Now()
 
 		reg.mu.Lock()
 		defer reg.mu.Unlock()
@@ -185,16 +210,103 @@ func (reg *Registry) SwitchVariant(name string) error {
 			// The tail of the output, because a failed switch is almost always
 			// a message from `once` or ssh, and "failed" with no cause is not
 			// worth reporting.
-			tail := string(output)
-			if len(tail) > 2000 {
-				tail = tail[len(tail)-2000:]
+			reg.variant = VariantState{
+				State:      VariantFailed,
+				Target:     name,
+				Error:      fmt.Sprintf("%v: %s", err, narrator.tail()),
+				StartedAt:  &startedAt,
+				FinishedAt: &finishedAt,
 			}
-			reg.variant = VariantState{State: VariantFailed, Target: name, Error: fmt.Sprintf("%v: %s", err, tail)}
 			return
 		}
 
-		reg.variant = VariantState{State: VariantIdle}
+		// Idle, but remembering what just landed: a page that only stopped
+		// saying "switching" would leave you guessing whether it worked.
+		reg.variant = VariantState{
+			State:      VariantIdle,
+			Target:     name,
+			StartedAt:  &startedAt,
+			FinishedAt: &finishedAt,
+		}
 	}()
 
 	return nil
+}
+
+// switchNarrator turns a running switch's output into the one line worth
+// showing, and keeps the tail in case it ends badly.
+//
+// Writes do not arrive on line boundaries, so a partial line is held back until
+// the rest of it turns up rather than being reported as a step of its own.
+type switchNarrator struct {
+	registry *Registry
+
+	mu        sync.Mutex
+	partial   string
+	collected strings.Builder
+}
+
+// How much output to keep for a failure message. A switch that fails does so in
+// a sentence or two from ssh, once or docker.
+const switchTailBytes = 2000
+
+// How bin/campfire-variant marks a line as a phase of its own, as opposed to
+// detail or output from something it drove. This is the contract between the
+// two: the script says which of its lines are worth showing, and everything
+// else is kept only in case the switch fails.
+const switchPhaseMarker = "==>"
+
+func (n *switchNarrator) Write(p []byte) (int, error) {
+	n.mu.Lock()
+	n.collected.Write(p)
+	n.partial += string(p)
+
+	lines := strings.Split(n.partial, "\n")
+	n.partial = lines[len(lines)-1]
+
+	step := ""
+	for _, line := range lines[:len(lines)-1] {
+		// Only the script's own phase markers, never simply the last thing
+		// printed. Everything a switch drives writes to these streams —
+		// docker, once, and the remote login shell, which on this build host
+		// greets every ssh with an error about a missing profile file. Reading
+		// the last line reported that greeting as the step.
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, switchPhaseMarker) {
+			continue
+		}
+
+		if phase := strings.TrimSpace(strings.TrimPrefix(trimmed, switchPhaseMarker)); phase != "" {
+			step = phase
+		}
+	}
+	n.mu.Unlock()
+
+	if step != "" {
+		n.registry.recordSwitchStep(step)
+	}
+	return len(p), nil
+}
+
+func (n *switchNarrator) tail() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	out := n.collected.String()
+	if len(out) > switchTailBytes {
+		out = out[len(out)-switchTailBytes:]
+	}
+	return out
+}
+
+// recordSwitchStep updates what the switch is doing, ignoring anything that
+// arrives after it has finished.
+func (reg *Registry) recordSwitchStep(step string) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+
+	if reg.variant.State != VariantSwitching {
+		return
+	}
+	reg.variant.Step = step
 }
