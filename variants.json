@@ -16,7 +16,15 @@
     "",
     "Every variant states every flag, including the ones it wants off. Leaving a",
     "flag out would make the result depend on what the previous variant set,",
-    "which is how a 'stock' baseline quietly measures someone else's change."
+    "which is how a 'stock' baseline quietly measures someone else's change.",
+    "",
+    "CAMPFIRE_COALESCE_BROADCAST is deliberately absent. It published one unread",
+    "notification per room instead of one per member and was the fastest change",
+    "measured here -- and it broke the unread badge, because clients subscribe to",
+    "user_<id>_unreads and nothing subscribes to the room stream it published to.",
+    "The harness could not see that: it subscribes to the channel and asserts",
+    "nothing arrives. A variant that removes a feature is not a faster server,",
+    "so the flag is gone from the branch and must not be settable from here."
   ],
 
   "_common_env": {
@@ -38,27 +46,18 @@
   "stock": {
     "description": "Campfire as it ships. The baseline every measurement is against.",
     "image": "ghcr.io/basecamp/once-campfire@sha256:0c50e967c317e2863dbcd16e513f6b814db80d945c487ac047b432b24c29b74b",
-    "env": {
-      "CAMPFIRE_BATCH_UNREAD": "0",
-      "CAMPFIRE_COALESCE_BROADCAST": "0"
-    }
+    "env": { "CAMPFIRE_BATCH_UNREAD": "0" }
   },
 
   "pragmas": {
-    "description": "Stock code, SQLite pragmas widened: 64MB page cache (stock 8MB), 4x checkpoint window, 5s busy timeout. Settings only — both application flags are off.",
+    "description": "Stock code with the performance database's SQLite pragmas applied: 64MB page cache against a ~20MB database, where stock's 8MB cannot hold it. Settings only — the one application flag is off.",
     "build_ref": "variant/perf-pragma",
-    "env": {
-      "CAMPFIRE_BATCH_UNREAD": "0",
-      "CAMPFIRE_COALESCE_BROADCAST": "0"
-    }
+    "env": { "CAMPFIRE_BATCH_UNREAD": "0" }
   },
 
   "tuned": {
-    "description": "The pragmas plus both application changes: unread UPDATEs debounced to 5s, and one broadcast per room instead of one per member. This is what ran from 2026-08-05 20:18.",
+    "description": "The pragmas plus batched unread: a membership row already marked unread within 5s is not rewritten. Every feature still works — unread_at is read as a boolean, and a row that has been read is always re-marked.",
     "build_ref": "variant/perf-pragma",
-    "env": {
-      "CAMPFIRE_BATCH_UNREAD": "1",
-      "CAMPFIRE_COALESCE_BROADCAST": "1"
-    }
+    "env": { "CAMPFIRE_BATCH_UNREAD": "1" }
   }
 }
