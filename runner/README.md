@@ -151,3 +151,26 @@ Two refusals, and they are the same rule from both sides:
   application under test, so doing it mid-run produces one run that measured two
   different servers and cannot say which.
 - A run is refused with `409` while a switch is in flight, for the same reason.
+
+### What "failed" means
+
+A run whose k6 thresholds were crossed exits non-zero, and that is a **result**,
+not a broken run: the run completed and every number it produced is good. The
+run reports `threshold_breach: true` so a dashboard can say which of the two it
+is, because the process state alone cannot — and calling the most interesting
+run of the day "failed" is worse than saying nothing.
+
+Note that only some scenarios declare thresholds at all. `chat`, `arrival` and
+`smoke` do not, so they never report a breach however slow the server was; the
+numbers are still in the results either way.
+
+### Publish states
+
+`""` → `pending` → `publishing` → `published` (or `failed`).
+
+`pending` is set the moment a run finishes, before the final progress payload is
+computed — which reads k6's whole output and takes seconds on a long run. A
+watcher that saw the empty string during that gap concluded nothing was coming
+and offered to publish results that were already on their way. Runs that nothing
+will publish — a cancelled one, or any run when no `--publish-cmd` is configured
+— stay at `""`, which is what makes "ask for it by hand" the right offer there.

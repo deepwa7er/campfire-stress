@@ -36,8 +36,25 @@ type Run struct {
 	// Publishing is what carries a finished run's results to the dashboard.
 	// It matters because the dashboard may not be on this machine: the results
 	// are written here, so something has to push them.
-	PublishState string `json:"publish_state"` // "", "publishing", "published", "failed"
+	// "" | "pending" | "publishing" | "published" | "failed"
+	//
+	// "pending" exists so a watcher can tell "the results are coming" from
+	// "nothing is going to happen unless you ask". Between a run finishing and
+	// its publish starting there is real work — the final progress payload is
+	// computed from k6's whole output, which is a hundred megabytes and several
+	// seconds on a long run — and a page that read the empty string during that
+	// window stopped waiting and offered to publish something that was already
+	// on its way.
+	PublishState string `json:"publish_state"`
 	PublishError string `json:"publish_error,omitempty"`
+
+	// Whether k6 ended the run because its thresholds were crossed.
+	//
+	// This is a RESULT, not a broken run: the run completed and every number it
+	// produced is good. It is reported as its own fact because the exit status
+	// alone cannot say it, and a page that only sees State would call the most
+	// interesting run of the day "failed".
+	ThresholdBreach bool `json:"threshold_breach,omitempty"`
 
 	cmd *exec.Cmd
 
@@ -210,6 +227,7 @@ func (reg *Registry) finish(run *Run, err error) (shape runShape, resultsDir str
 	if err == nil {
 		run.State = StateSucceeded
 		run.ExitCode = 0
+		reg.markPublishPending(run)
 		return shape, resultsDir, true
 	}
 
@@ -222,13 +240,33 @@ func (reg *Registry) finish(run *Run, err error) (shape runShape, resultsDir str
 	}
 
 	run.ExitCode = exitErr.ExitCode()
-	// run.sh exits non-zero when a k6 threshold is breached, which is a
-	// legitimate result rather than a broken run. The distinction is left to
-	// the caller, which has the log.
 	run.Error = fmt.Sprintf("exited with status %d", run.ExitCode)
 
+	// run.sh passes k6's exit status through, and k6 uses this one to mean "the
+	// run finished and your thresholds were crossed" — a legitimate result
+	// rather than a broken run. Said here, where the wrapping happens, because
+	// no reader of State could work it out.
+	run.ThresholdBreach = run.ExitCode == k6ThresholdExitCode
+
 	// A threshold breach still produced real results, so publish them.
+	reg.markPublishPending(run)
 	return shape, resultsDir, true
+}
+
+// k6 exits with this when a run completed but its thresholds were crossed.
+const k6ThresholdExitCode = 99
+
+// markPublishPending records that results are on their way, before the work
+// that delays them starts.
+//
+// Only where publishing can actually happen: with no publish command
+// configured, nothing is coming and a caller must be free to ask for it by
+// hand rather than waiting forever.
+func (reg *Registry) markPublishPending(run *Run) {
+	if reg.publishCmd == "" {
+		return
+	}
+	run.PublishState = "pending"
 }
 
 // Publish ships a finished run's results to the dashboard by executing the
