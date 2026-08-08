@@ -24,7 +24,14 @@
     "user_<id>_unreads and nothing subscribes to the room stream it published to.",
     "The harness could not see that: it subscribes to the channel and asserts",
     "nothing arrives. A variant that removes a feature is not a faster server,",
-    "so the flag is gone from the branch and must not be settable from here."
+    "so the flag is gone from the branch and must not be settable from here.",
+    "",
+    "There were three variants until now. `pragmas` was the same image as",
+    "`tuned` with CAMPFIRE_BATCH_UNREAD=0, which is what let a run attribute a",
+    "result to the SQLite settings alone rather than to the pair of changes.",
+    "It was dropped for simplicity, and a measurement against `tuned` can now",
+    "only say the two together did something. Put it back if that question",
+    "matters: same build_ref, the flag at 0, and one pair of runs answers it."
   ],
 
   "_common_env": {
@@ -49,14 +56,8 @@
     "env": { "CAMPFIRE_BATCH_UNREAD": "0" }
   },
 
-  "pragmas": {
-    "description": "Stock code with the performance database's SQLite pragmas applied: 64MB page cache against a ~20MB database, where stock's 8MB cannot hold it. Settings only — the one application flag is off.",
-    "build_ref": "variant/perf-pragma",
-    "env": { "CAMPFIRE_BATCH_UNREAD": "0" }
-  },
-
   "tuned": {
-    "description": "The pragmas plus batched unread: a membership row already marked unread within 5s is not rewritten. Every feature still works — unread_at is read as a boolean, and a row that has been read is always re-marked.",
+    "description": "Two changes together: the SQLite pragmas (64MB page cache against a ~20MB database, where stock's 8MB cannot hold it) and batched unread (a membership row already marked unread within 5s is not rewritten). Every feature still works — unread_at is read as a boolean, and a row that has been read is always re-marked.",
     "build_ref": "variant/perf-pragma",
     "env": { "CAMPFIRE_BATCH_UNREAD": "1" }
   }
