@@ -170,7 +170,7 @@ func (reg *Registry) SwitchVariant(name string) error {
 	reg.mu.Lock()
 
 	for _, run := range reg.runs {
-		if run.Running() {
+		if run.Active() {
 			reg.mu.Unlock()
 			return ErrBusy
 		}
@@ -196,7 +196,7 @@ func (reg *Registry) SwitchVariant(name string) error {
 		// watcher sees is the one happening now. Both streams go to the same
 		// place: the script narrates itself on stdout and the tools it drives
 		// complain on stderr, and a watcher wants whichever came last.
-		narrator := &switchNarrator{registry: reg}
+		narrator := &phaseNarrator{record: reg.recordSwitchStep}
 		cmd.Stdout = narrator
 		cmd.Stderr = narrator
 
@@ -233,13 +233,18 @@ func (reg *Registry) SwitchVariant(name string) error {
 	return nil
 }
 
-// switchNarrator turns a running switch's output into the one line worth
+// phaseNarrator turns a long-running command's output into the one line worth
 // showing, and keeps the tail in case it ends badly.
 //
+// Shared by the variant switch and by seeding a company: both are minutes of
+// work behind a single word of state, and both mark their phases the same way.
 // Writes do not arrive on line boundaries, so a partial line is held back until
 // the rest of it turns up rather than being reported as a step of its own.
-type switchNarrator struct {
-	registry *Registry
+type phaseNarrator struct {
+	// Where a phase goes. A function rather than a registry, because the two
+	// callers keep their step in different places — one on the variant state,
+	// one on the run.
+	record func(step string)
 
 	mu        sync.Mutex
 	partial   string
@@ -256,7 +261,7 @@ const switchTailBytes = 2000
 // else is kept only in case the switch fails.
 const switchPhaseMarker = "==>"
 
-func (n *switchNarrator) Write(p []byte) (int, error) {
+func (n *phaseNarrator) Write(p []byte) (int, error) {
 	n.mu.Lock()
 	n.collected.Write(p)
 	n.partial += string(p)
@@ -282,13 +287,13 @@ func (n *switchNarrator) Write(p []byte) (int, error) {
 	}
 	n.mu.Unlock()
 
-	if step != "" {
-		n.registry.recordSwitchStep(step)
+	if step != "" && n.record != nil {
+		n.record(step)
 	}
 	return len(p), nil
 }
 
-func (n *switchNarrator) tail() string {
+func (n *phaseNarrator) tail() string {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 

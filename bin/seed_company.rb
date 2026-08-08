@@ -61,7 +61,9 @@ raise "EMPLOYEES must be at least 2" if EMPLOYEES < 2
 # runs at the same size are measuring the same place.
 srand(1234)
 
-def log(message) = warn("[seed] #{message}")
+# Phases are marked with ==>, the same contract bin/campfire-variant uses: the
+# runner service reads those lines to say what a seed is doing right now.
+def log(message) = warn("==> #{message}")
 
 # ── nothing is a company until the end ────────────────────────────────────────
 File.delete(MARKER_PATH) if File.exist?(MARKER_PATH)

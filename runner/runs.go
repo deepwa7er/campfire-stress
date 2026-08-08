@@ -1,11 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -14,6 +17,10 @@ import (
 type State string
 
 const (
+	// A company is being built for this run. It precedes running rather than
+	// being a separate object because it is part of the run: the numbers are
+	// only meaningful against the company they were measured on.
+	StateSeeding   State = "seeding"
 	StateRunning   State = "running"
 	StateSucceeded State = "succeeded"
 	StateFailed    State = "failed"
@@ -48,6 +55,14 @@ type Run struct {
 	PublishState string `json:"publish_state"`
 	PublishError string `json:"publish_error,omitempty"`
 
+	// How many employees the company for this run has. The number asked for IS
+	// the company under the seeded model, so this is also the VU count.
+	Employees int `json:"employees,omitempty"`
+
+	// What the run is doing before it is running: which phase of building its
+	// company. Empty once k6 has started, because from there the state says it.
+	Step string `json:"step,omitempty"`
+
 	// Whether k6 ended the run because its thresholds were crossed.
 	//
 	// This is a RESULT, not a broken run: the run completed and every number it
@@ -69,6 +84,11 @@ type Run struct {
 }
 
 func (r *Run) Running() bool { return r.State == StateRunning }
+
+// Active is "this run has the machine", which starts when its company does.
+// Anything that must not happen alongside a run must not happen alongside the
+// seeding either: the database is being rebuilt underneath the application.
+func (r *Run) Active() bool { return r.State == StateRunning || r.State == StateSeeding }
 
 type Registry struct {
 	mu         sync.Mutex
@@ -112,10 +132,10 @@ func (reg *Registry) Start(req StartRequest) (*Run, error) {
 	}
 
 	reg.mu.Lock()
-	defer reg.mu.Unlock()
 
 	for _, r := range reg.runs {
-		if r.Running() {
+		if r.Active() {
+			reg.mu.Unlock()
 			return nil, ErrBusy
 		}
 	}
@@ -125,6 +145,7 @@ func (reg *Registry) Start(req StartRequest) (*Run, error) {
 	// container that is restarting underneath it, and would report that as the
 	// variant it was switching to.
 	if reg.variant.State == VariantSwitching {
+		reg.mu.Unlock()
 		return nil, fmt.Errorf("%w to %q — wait for it to finish", ErrSwitching, reg.variant.Target)
 	}
 
@@ -133,16 +154,137 @@ func (reg *Registry) Start(req StartRequest) (*Run, error) {
 	// back out of its logs.
 	stamp := time.Now().Format(stampLayout)
 	resultsDir := filepath.Join("results", stamp)
-	absResults := filepath.Join(reg.harnessDir, resultsDir)
 
-	if err := os.MkdirAll(absResults, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(reg.harnessDir, resultsDir), 0o755); err != nil {
+		reg.mu.Unlock()
 		return nil, fmt.Errorf("creating results directory: %w", err)
 	}
 
-	logPath := filepath.Join(absResults, "runner.log")
-	logFile, err := os.Create(logPath)
+	run := &Run{
+		ID:         stamp,
+		Scenario:   req.Scenario,
+		Levers:     env,
+		Note:       req.Note,
+		State:      StateRunning,
+		StartedAt:  time.Now(),
+		ResultsDir: resultsDir,
+		LogPath:    filepath.Join(reg.harnessDir, resultsDir, "runner.log"),
+	}
+
+	// A run whose company has to be built first starts in `seeding`, and says
+	// so before any of the work begins. Building it takes seconds, not the
+	// instant a caller might assume, and a page that showed "running" through
+	// it would be reporting a load test that had not started.
+	employees := companySize(env)
+	if employees > 0 {
+		run.Employees = employees
+		run.State = StateSeeding
+	}
+
+	reg.runs[run.ID] = run
+	reg.order = append(reg.order, run.ID)
+	reg.mu.Unlock()
+
+	// Everything else happens off the request: seeding a company and running a
+	// load test are minutes of work between them, and the caller needs the run
+	// back now so it has something to watch.
+	go reg.conduct(run, scenarioPath, env)
+
+	return run, nil
+}
+
+// conduct takes a registered run from seeding, if it needs it, through to k6
+// having finished.
+func (reg *Registry) conduct(run *Run, scenarioPath string, env map[string]string) {
+	if run.State == StateSeeding {
+		if err := reg.seedCompany(run); err != nil {
+			reg.failBeforeStarting(run, err)
+			return
+		}
+
+		// Cancelled while the company was being built. Nothing has measured
+		// anything, so there is no result to publish and nothing to stop.
+		if reg.cancelled(run) {
+			return
+		}
+	}
+
+	if err := reg.launch(run, scenarioPath, env); err != nil {
+		reg.failBeforeStarting(run, fmt.Errorf("starting run.sh: %w", err))
+	}
+}
+
+// seedCompany builds the company this run needs, when the one in the database
+// is not it.
+//
+// The size is checked rather than assumed, and a database that reports no
+// company at all — which is what a seed that died halfway leaves behind — is
+// treated as the wrong size rather than as a maybe.
+func (reg *Registry) seedCompany(run *Run) error {
+	reg.recordStep(run, "checking the seeded company")
+
+	seeded, err := reg.seededCompany()
 	if err != nil {
-		return nil, fmt.Errorf("creating log file: %w", err)
+		return fmt.Errorf("reading the seeded company: %w", err)
+	}
+
+	if seeded == run.Employees {
+		reg.recordStep(run, fmt.Sprintf("a company of %d is already seeded", seeded))
+		return nil
+	}
+
+	reg.recordStep(run, fmt.Sprintf("building a company of %d employees", run.Employees))
+
+	cmd := exec.Command(filepath.Join("bin", "seed-company.sh"), "--employees", strconv.Itoa(run.Employees))
+	cmd.Dir = reg.harnessDir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	narrator := &phaseNarrator{record: func(step string) { reg.recordStep(run, step) }}
+	cmd.Stdout = narrator
+	cmd.Stderr = narrator
+
+	reg.mu.Lock()
+	run.cmd = cmd
+	reg.mu.Unlock()
+
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("seeding a company of %d: %v: %s", run.Employees, err, narrator.tail())
+	}
+	return nil
+}
+
+// seededCompany is the size of the company currently in the database, or zero
+// when there is not a finished one.
+func (reg *Registry) seededCompany() (int, error) {
+	cmd := exec.Command(filepath.Join("bin", "seed-company.sh"), "--check")
+	cmd.Dir = reg.harnessDir
+
+	out, err := cmd.Output()
+	if err != nil {
+		return 0, err
+	}
+
+	// No marker means no company: a seed that died halfway writes nothing, and
+	// that is deliberately indistinguishable from never having seeded.
+	trimmed := strings.TrimSpace(string(out))
+	if trimmed == "" {
+		return 0, nil
+	}
+
+	var marker struct {
+		Employees int `json:"employees"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &marker); err != nil {
+		return 0, fmt.Errorf("the seed marker is not JSON: %w", err)
+	}
+	return marker.Employees, nil
+}
+
+// launch starts run.sh and hands the run to wait().
+func (reg *Registry) launch(run *Run, scenarioPath string, env map[string]string) error {
+	logFile, err := os.Create(run.LogPath)
+	if err != nil {
+		return err
 	}
 
 	cmd := exec.Command("bin/run.sh", scenarioPath)
@@ -155,34 +297,77 @@ func (reg *Registry) Start(req StartRequest) (*Run, error) {
 	// samplers running for an hour. Killing the group takes the whole tree down.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	cmd.Env = append(os.Environ(), "RUN_STAMP="+stamp)
+	cmd.Env = append(os.Environ(), "RUN_STAMP="+run.ID)
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 
 	if err := cmd.Start(); err != nil {
 		logFile.Close()
-		return nil, fmt.Errorf("starting run.sh: %w", err)
+		return err
 	}
 
-	run := &Run{
-		ID:         stamp,
-		Scenario:   req.Scenario,
-		Levers:     env,
-		Note:       req.Note,
-		State:      StateRunning,
-		StartedAt:  time.Now(),
-		ResultsDir: resultsDir,
-		LogPath:    logPath,
-		cmd:        cmd,
-	}
-
-	reg.runs[run.ID] = run
-	reg.order = append(reg.order, run.ID)
+	reg.mu.Lock()
+	run.cmd = cmd
+	run.State = StateRunning
+	run.Step = ""
+	// Restarted here rather than at registration: the clock a reader cares
+	// about is the load test's, and a company that took a minute to build is
+	// not part of it.
+	run.StartedAt = time.Now()
+	reg.mu.Unlock()
 
 	go reg.wait(run, logFile)
+	return nil
+}
 
-	return run, nil
+// failBeforeStarting records a run that never reached k6.
+func (reg *Registry) failBeforeStarting(run *Run, err error) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+
+	if run.State == StateCanceled {
+		return
+	}
+
+	finished := time.Now()
+	run.State = StateFailed
+	run.Error = err.Error()
+	run.Step = ""
+	run.FinishedAt = &finished
+}
+
+func (reg *Registry) recordStep(run *Run, step string) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+
+	if run.State == StateSeeding {
+		run.Step = step
+	}
+}
+
+func (reg *Registry) cancelled(run *Run) bool {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	return run.State == StateCanceled
+}
+
+// companySize is how many employees a run needs to exist.
+//
+// Under the seeded-company model the number asked for IS the company: every
+// employee is online, so the run needs exactly that many identities. Scenarios
+// name it differently — VUS for the spread scenarios, PEOPLE for the hot room —
+// and a scenario that names neither (smoke) needs no company of its own.
+func companySize(env map[string]string) int {
+	largest := 0
+	for _, lever := range []string{"VUS", "PEOPLE", "USER_POOL"} {
+		if raw, ok := env[lever]; ok {
+			if n, err := strconv.Atoi(raw); err == nil && n > largest {
+				largest = n
+			}
+		}
+	}
+	return largest
 }
 
 func (reg *Registry) wait(run *Run, logFile *os.File) {
@@ -320,7 +505,7 @@ func (reg *Registry) Cancel(id string) error {
 	if !ok {
 		return fmt.Errorf("no such run")
 	}
-	if !run.Running() {
+	if !run.Active() {
 		return fmt.Errorf("run is not running")
 	}
 
@@ -359,7 +544,7 @@ func (reg *Registry) Active() *Run {
 	defer reg.mu.Unlock()
 
 	for _, r := range reg.runs {
-		if r.Running() {
+		if r.Active() {
 			return r
 		}
 	}
@@ -370,7 +555,7 @@ func (reg *Registry) Active() *Run {
 // not leave a load test hammering the target with nothing supervising it.
 func (reg *Registry) ShutdownAll() {
 	for _, run := range reg.List() {
-		if run.Running() {
+		if run.Active() {
 			_ = reg.Cancel(run.ID)
 		}
 	}

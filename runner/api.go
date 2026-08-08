@@ -223,7 +223,7 @@ func (a *API) publish(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "no such run")
 		return
 	}
-	if run.Running() {
+	if run.Active() {
 		writeError(w, http.StatusConflict, "run is still in progress")
 		return
 	}
