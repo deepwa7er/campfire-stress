@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -101,13 +102,29 @@ func (a *API) start(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, run)
 }
 
+// runView is a run plus what it recorded about the server it is measuring.
+//
+// Embedded so the run's own fields stay where callers already expect them. The
+// server record is read from the run's results directory on demand rather than
+// held here, because bin/run.sh is what writes it — and reading it back means
+// the live page and the imported one describe the server from the same source
+// rather than from two.
+type runView struct {
+	*Run
+	Server map[string]string `json:"server,omitempty"`
+}
+
 func (a *API) show(w http.ResponseWriter, r *http.Request) {
 	run, ok := a.registry.Get(r.PathValue("id"))
 	if !ok {
 		writeError(w, http.StatusNotFound, "no such run")
 		return
 	}
-	writeJSON(w, http.StatusOK, run)
+
+	writeJSON(w, http.StatusOK, runView{
+		Run:    run,
+		Server: serverFromConfig(filepath.Join(a.registry.harnessDir, run.ResultsDir)),
+	})
 }
 
 func (a *API) cancel(w http.ResponseWriter, r *http.Request) {
