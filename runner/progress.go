@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/csv"
 	"io"
 	"os"
 	"path/filepath"
@@ -208,6 +209,15 @@ type Progress struct {
 	// out of capacity, and the shortfall is not the server's fault.
 	Dropped int `json:"dropped"`
 
+	// Every request the harness has sent so far, and how many of them the
+	// application never answered at all.
+	//
+	// Live because waiting for them is waiting to find out whether the server
+	// is still there: an unanswered request is not a slow one. The dashboard
+	// recomputes both from the same file after the run and must agree.
+	Requests   int `json:"requests"`
+	Unanswered int `json:"unanswered"`
+
 	// The rate the test intended to send, second by second -- rising through the
 	// ramp, then flat.
 	//
@@ -238,15 +248,39 @@ type progressState struct {
 	// in k6's output represents one finished request.
 	requests map[int64]int
 
+	// The same rows totalled, and how many of them the application never
+	// answered at all. Reported while the run is still going because a page
+	// that can only show these afterwards makes you wait to learn the one thing
+	// that says whether the server is up: a request that got no answer is not a
+	// slow request, it is an absent server.
+	completed  int
+	unanswered int
+
+	// Which column of metrics.csv holds the HTTP status, learned from the
+	// header rather than assumed, so a change to k6's column order cannot
+	// silently start counting the wrong field. -1 until the header is seen.
+	statusIndex int
+
 	// Iterations k6 abandoned because it had no free VU to run them.
 	dropped int
 }
 
+// Statuses that mean the application never answered.
+//
+// These are not "errors" in the sense a 4xx is. A 404 or a 500 is the app
+// responding -- it received the request, ran, and decided something. Every
+// status here means it did not: 0 is no response at all, and the 5xx three are
+// answers the proxy invented because the app produced none. Mirrors
+// Analysis::UNANSWERED_STATUSES in readout, which counts the same thing from
+// the same file after the run.
+var unansweredStatuses = map[int]bool{0: true, 502: true, 503: true, 504: true}
+
 func newProgressState() *progressState {
 	return &progressState{
-		open:     map[int64][]float64{},
-		closed:   map[int64]float64{},
-		requests: map[int64]int{},
+		open:        map[int64][]float64{},
+		closed:      map[int64]float64{},
+		requests:    map[int64]int{},
+		statusIndex: -1,
 	}
 }
 
@@ -287,6 +321,8 @@ func computeProgress(dir string, shape runShape, prog *progressState, rolling *r
 		HostCores:       hostCores,
 		TargetRps:       target,
 		Dropped:         prog.dropped,
+		Requests:        prog.completed,
+		Unanswered:      prog.unanswered,
 		TargetSeries:    nil, // filled in below, once the data's extent is known
 		Rps:             rolling.series(),
 		Deliveries:      rolling.deliverySeries(),
@@ -352,11 +388,23 @@ func (s *progressState) consume(path string, start int64) {
 		}
 		consumed += int64(len(line))
 
+		// The header names the columns. Seen once, on the first read, because a
+		// fresh accumulator starts at offset zero.
+		if strings.HasPrefix(line, "metric_name,") {
+			s.statusIndex = columnIndex(line, "status")
+			continue
+		}
+
 		if strings.HasPrefix(line, "http_reqs,") {
 			if at, err := strconv.ParseInt(strings.SplitN(line, ",", 4)[1], 10, 64); err == nil {
 				if bucket := (at - start) / requestBucketSeconds; bucket >= 0 {
 					s.requests[bucket]++
 				}
+			}
+
+			s.completed++
+			if s.neverAnswered(line) {
+				s.unanswered++
 			}
 			continue
 		}
@@ -391,6 +439,47 @@ func (s *progressState) consume(path string, start int64) {
 
 	s.offset = consumed
 	s.closeCompleted()
+}
+
+// columnIndex finds a named column in the header row.
+func columnIndex(header, name string) int {
+	for i, column := range strings.Split(strings.TrimSpace(header), ",") {
+		if column == name {
+			return i
+		}
+	}
+	return -1
+}
+
+// neverAnswered reports whether an http_reqs row is a request the application
+// produced no response for.
+//
+// Parsed as CSV rather than split on commas, because the status sits past
+// fields that genuinely contain them -- `error` in particular, which is only
+// populated on exactly the failures being counted here. Affordable because it
+// is one parse per request row rather than per line.
+//
+// A row that cannot be read is not counted. Guessing either way would be worse:
+// an inflated count invents an outage and a dropped row hides one.
+func (s *progressState) neverAnswered(line string) bool {
+	if s.statusIndex < 0 {
+		return false
+	}
+
+	fields, err := csv.NewReader(strings.NewReader(line)).Read()
+	if err != nil || s.statusIndex >= len(fields) {
+		return false
+	}
+
+	// Parsed strictly: k6 leaves this empty when there was no response, and
+	// Atoi("") failing is what keeps an empty field from reading as status 0 --
+	// which is itself one of the statuses being looked for.
+	status, err := strconv.Atoi(fields[s.statusIndex])
+	if err != nil {
+		return false
+	}
+
+	return unansweredStatuses[status]
 }
 
 // closeCompleted collapses every bucket older than the newest one into its p95

@@ -132,6 +132,55 @@ func runDirectories(harnessDir string) ([]string, error) {
 	return dirs, nil
 }
 
+// readRunConfig parses the key=value file bin/run.sh writes beside a run's
+// results, which is the run's own record of what produced it.
+func readRunConfig(dir string) (map[string]string, error) {
+	data, err := os.ReadFile(filepath.Join(dir, "run-config.txt"))
+	if err != nil {
+		return nil, fmt.Errorf("reading run-config.txt: %w", err)
+	}
+
+	values := map[string]string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok && key != "" && value != "" {
+			values[key] = value
+		}
+	}
+	return values, nil
+}
+
+// serverFromConfig is what a run recorded about the server it measures, read
+// back from its own results directory.
+//
+// Reported while the run is still going so its page can say what it is
+// measuring from the first second, rather than only once the results have been
+// imported somewhere else. It is the same record the dashboard will later
+// store, read from the same file, so the live page and the finished one cannot
+// disagree about it.
+//
+// Absent rather than guessed when the file has not been written yet — bin/run.sh
+// writes it within a second of starting — or when the run predates the harness
+// recording it at all.
+func serverFromConfig(dir string) map[string]string {
+	values, err := readRunConfig(dir)
+	if err != nil {
+		return nil
+	}
+
+	server := map[string]string{}
+	for _, key := range []string{"variant", "server_image", "server_digest", "server_env"} {
+		if value := values[key]; value != "" {
+			server[key] = value
+		}
+	}
+
+	if len(server) == 0 {
+		return nil
+	}
+	return server
+}
+
 // shapeFromConfig recovers a finished run's shape from the run-config.txt that
 // bin/run.sh wrote beside its results.
 //
@@ -141,21 +190,14 @@ func runDirectories(harnessDir string) ([]string, error) {
 // that names it -- which is the start time to the second, since the stamp is
 // taken when the run begins.
 func shapeFromConfig(dir string) (runShape, error) {
-	path := filepath.Join(dir, "run-config.txt")
-
-	data, err := os.ReadFile(path)
+	values, err := readRunConfig(dir)
 	if err != nil {
-		return runShape{}, fmt.Errorf("reading run-config.txt: %w", err)
+		return runShape{}, err
 	}
 
 	shape := runShape{Levers: map[string]string{}}
 
-	for _, line := range strings.Split(string(data), "\n") {
-		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
-		if !ok || value == "" {
-			continue
-		}
-
+	for key, value := range values {
 		switch key {
 		case "stamp":
 			// Local time, because that is what bin/run.sh's `date` and the
@@ -171,9 +213,12 @@ func shapeFromConfig(dir string) (runShape, error) {
 			// bare name, the same one the API accepts.
 			shape.Scenario = strings.TrimSuffix(filepath.Base(value), ".js")
 
-		case "target", "generator", "k6":
+		case "target", "generator", "k6", "variant", "server_image", "server_digest", "server_env":
 			// Provenance rather than configuration: they say what was measured
-			// and with what, and neither changes the shape of the run.
+			// and with what, and neither changes the shape of the run. Without
+			// this the server keys would be collected as levers — harmless,
+			// since nothing looks up a lever by those names, but a lie about
+			// what the run was asked to do.
 
 		default:
 			// bin/run.sh writes every lever it knows about, marking the ones
