@@ -182,7 +182,7 @@ func TestSwitchIsRefusedWhileAnotherSwitchRuns(t *testing.T) {
 func TestASwitchReportsWhatItIsDoing(t *testing.T) {
 	reg := NewRegistry(t.TempDir(), "")
 	reg.variant = VariantState{State: VariantSwitching, Target: "tuned"}
-	narrator := &switchNarrator{registry: reg}
+	narrator := &phaseNarrator{record: reg.recordSwitchStep}
 
 	narrator.Write([]byte("==> switching 100.100.110.47 to 'tuned'\n" +
 		"==> building the image from 6d2cf0a (a few minutes)\n"))
@@ -208,7 +208,7 @@ func TestStepsAreIgnoredOnceTheSwitchIsOver(t *testing.T) {
 	reg := NewRegistry(t.TempDir(), "")
 	reg.variant = VariantState{State: VariantIdle, Target: "tuned"}
 
-	(&switchNarrator{registry: reg}).Write([]byte("==> now running:\n"))
+	(&phaseNarrator{record: reg.recordSwitchStep}).Write([]byte("==> now running:\n"))
 
 	if got := reg.VariantStatus().Step; got != "" {
 		t.Errorf("step = %q, want none once the switch is idle", got)
@@ -220,7 +220,7 @@ func TestStepsAreIgnoredOnceTheSwitchIsOver(t *testing.T) {
 func TestTheOutputIsKeptForAFailureMessage(t *testing.T) {
 	reg := NewRegistry(t.TempDir(), "")
 	reg.variant = VariantState{State: VariantSwitching}
-	narrator := &switchNarrator{registry: reg}
+	narrator := &phaseNarrator{record: reg.recordSwitchStep}
 
 	narrator.Write([]byte("==> deploying\nError: hostname already in use\n"))
 
@@ -236,7 +236,7 @@ func TestTheOutputIsKeptForAFailureMessage(t *testing.T) {
 func TestOnlyTheScriptsOwnPhasesBecomeSteps(t *testing.T) {
 	reg := NewRegistry(t.TempDir(), "")
 	reg.variant = VariantState{State: VariantSwitching, Target: "tuned"}
-	narrator := &switchNarrator{registry: reg}
+	narrator := &phaseNarrator{record: reg.recordSwitchStep}
 
 	narrator.Write([]byte("==> deploying localhost:5000/campfire:6d2cf0a\n"))
 	narrator.Write([]byte("source: Error encountered while sourcing file \"~/.deno/env.fish\"\n"))

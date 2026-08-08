@@ -2,8 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -114,5 +117,90 @@ func TestThresholdBreachIsSerialisedForTheDashboard(t *testing.T) {
 
 	if !strings.Contains(string(body), `"threshold_breach":true`) {
 		t.Errorf("run JSON = %s, want it to carry threshold_breach", body)
+	}
+}
+
+// The number asked for IS the company under the seeded model: every employee is
+// online, so a run needs exactly that many identities to exist.
+func TestCompanySizeIsTheLargestPopulationLever(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want int
+	}{
+		{"the spread scenarios name it VUS", map[string]string{"VUS": "300"}, 300},
+		{"the hot room names it PEOPLE", map[string]string{"PEOPLE": "200"}, 200},
+		{"identities cannot be fewer than employees", map[string]string{"VUS": "300", "USER_POOL": "500"}, 500},
+		{"a scenario naming none needs no company", map[string]string{"HOLD": "2m"}, 0},
+		{"a lever that is not a number is not a size", map[string]string{"VUS": "lots"}, 0},
+	}
+
+	for _, c := range cases {
+		if got := companySize(c.env); got != c.want {
+			t.Errorf("%s: companySize(%v) = %d, want %d", c.name, c.env, got, c.want)
+		}
+	}
+}
+
+// A database with no marker is a database with no company: that is what a seed
+// that died halfway leaves, and it must read as "wrong size" rather than as the
+// size it was aiming for.
+func TestAnUnseededDatabaseReportsNoCompany(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeSeedScript(t, dir, "")
+
+	reg := NewRegistry(dir, "")
+	got, err := reg.seededCompany()
+	if err != nil {
+		t.Fatalf("seededCompany: %v", err)
+	}
+	if got != 0 {
+		t.Errorf("seededCompany = %d, want 0", got)
+	}
+}
+
+func TestASeededDatabaseReportsItsSize(t *testing.T) {
+	dir := t.TempDir()
+	writeFakeSeedScript(t, dir, `{"employees": 300, "all_hands_room_id": 12}`)
+
+	reg := NewRegistry(dir, "")
+	got, err := reg.seededCompany()
+	if err != nil {
+		t.Fatalf("seededCompany: %v", err)
+	}
+	if got != 300 {
+		t.Errorf("seededCompany = %d, want 300", got)
+	}
+}
+
+// Seeding holds the machine exactly as running does: the database is being
+// rebuilt underneath the application, so a second run or a variant switch
+// starting then would measure something that is still being built.
+func TestSeedingIsBusy(t *testing.T) {
+	reg := NewRegistry(t.TempDir(), "")
+	reg.runs["20260101-000000"] = &Run{ID: "20260101-000000", State: StateSeeding}
+
+	if _, err := reg.Start(StartRequest{Scenario: "chat", Levers: map[string]string{"PEOPLE": "10"}}); !errors.Is(err, ErrBusy) {
+		t.Errorf("Start during seeding = %v, want ErrBusy", err)
+	}
+	if err := reg.SwitchVariant("stock"); !errors.Is(err, ErrBusy) {
+		t.Errorf("SwitchVariant during seeding = %v, want ErrBusy", err)
+	}
+	if reg.Active() == nil {
+		t.Error("a seeding run must count as the active run")
+	}
+}
+
+// writeFakeSeedScript stands in for bin/seed-company.sh, which needs a machine.
+func writeFakeSeedScript(t *testing.T, dir, checkOutput string) {
+	t.Helper()
+
+	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nprintf '%s'\n"
+	if err := os.WriteFile(filepath.Join(dir, "bin", "seed-company.sh"),
+		[]byte(fmt.Sprintf(script, checkOutput)), 0o755); err != nil {
+		t.Fatal(err)
 	}
 }
