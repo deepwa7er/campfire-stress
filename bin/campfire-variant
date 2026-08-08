@@ -349,7 +349,7 @@ source_dir="$1"; commit="$2"; tag="$3"; rebuild="${4:-keep}"; registry="$5"
 # The registry is brought up on demand and left running. It holds only variant
 # images and answers on loopback.
 if ! docker ps --format '{{.Names}}' | grep -qx "$registry"; then
-  echo "    starting the variant image registry"
+  echo "==> starting the variant image registry"
   docker rm -f "$registry" >/dev/null 2>&1 || true
   docker run -d --name "$registry" --restart unless-stopped \
     -p 127.0.0.1:5000:5000 \
@@ -358,10 +358,14 @@ if ! docker ps --format '{{.Names}}' | grep -qx "$registry"; then
   sleep 2
 fi
 
+# Phases are marked with ==>, which is the contract with the runner service:
+# those are the lines worth showing as "what the switch is doing right now".
+# Everything else on these streams — docker, once, and the remote login shell —
+# is detail, and is kept only in case the switch fails.
 if [ "$rebuild" != "rebuild" ] && docker image inspect "$tag" >/dev/null 2>&1; then
-  echo "    $tag already built"
+  echo "==> the image is already built"
 else
-  echo "    building $tag from $commit (a few minutes)"
+  echo "==> building the image from $commit (a few minutes)"
   cd "$HOME/$source_dir"
 
   # The context is an archive of one resolved commit, not a checkout: a build
@@ -369,8 +373,9 @@ else
   # source tree is sitting on, and cannot drift between resolving the ref and
   # reading it.
   git archive --format=tar "$commit" | docker build -q -t "$tag" - >/dev/null
-  echo "    built $tag"
 fi
+
+echo "==> pushing the image to the build host's registry"
 
 # Pushed every time, not only after a build: the registry can be pruned or
 # recreated independently of the image cache, and a deploy that pulls a tag
