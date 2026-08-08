@@ -93,12 +93,43 @@ export const MESSAGE_INTERVAL_SECONDS = int('MESSAGE_INTERVAL_SECONDS', 20);
 
 // --- Behaviour --------------------------------------------------------------
 
-// Room 1 is "Room 0" in the performance seed, and it is the pathological case:
-// all 10,000 users are members, so every message posted there triggers an
-// `update_all` across ~10k membership rows plus a fan-out to every subscriber.
-// This share of VUs anchors there; the rest browse rooms from their own sidebar.
-export const HOT_ROOM_ID = int('HOT_ROOM_ID', 1);
+// The all-hands room: the one room every employee belongs to, and the
+// pathological case. A message posted there triggers an `update_all` across a
+// membership row per employee plus a fan-out to every subscriber, so its cost
+// grows with the company rather than with the team.
+//
+// Its id comes from the seed rather than from a constant. bin/seed-company.sh
+// records it in rooms.json, because the room is created fresh for each company
+// and hardcoding an id is how a run ends up posting into whatever room happens
+// to be first — which for a while was a 10,000-member room belonging to a
+// company nobody asked for.
+// Opened relative to THIS file, which is the repository root — not relative to
+// lib/session.js, where the other manifest read happens. k6 resolves open()
+// against the file that calls it, so the two need different paths to the same
+// file.
+const ROOMS_MANIFEST = (() => {
+  try {
+    return JSON.parse(open('./rooms.json'));
+  } catch (error) {
+    return {};
+  }
+})();
+
+// Null when there is no manifest, and deliberately not 1. Room 1 was the
+// 10,000-member room of the old fixed seed; under a seeded company it is
+// whatever room happens to have been created first, and posting into it would
+// be measuring a room nobody chose. chooseRoom() skips the all-hands path when
+// this is null, so a missing manifest costs the emphasis rather than the run.
+export const HOT_ROOM_ID = __ENV.HOT_ROOM_ID ? int('HOT_ROOM_ID', 0) : (ROOMS_MANIFEST.all_hands_room_id || null);
+
+// How often a post lands in the all-hands room. An announcement channel is
+// read by everyone and written to rarely; at anything like an even share it
+// stops being an announcement channel and becomes the whole test.
 export const HOT_ROOM_SHARE = float('HOT_ROOM_SHARE', 0.5);
+
+// How many employees the seeded company has, so a scenario can refuse to run a
+// load the company cannot supply people for.
+export const SEEDED_EMPLOYEES = ROOMS_MANIFEST.employees || null;
 
 // --- Room size -------------------------------------------------------------
 
