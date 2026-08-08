@@ -23,13 +23,14 @@
 #     are two to ten people and a few are large. Real chat looks like that.
 #   - Message history in a fraction of rooms, so reads have something to cost.
 #
-# COMPLETION IS RECORDED LAST:
+# COMPLETION IS RECORDED BY THE CALLER:
 #
-# The marker file is deleted before anything is touched and written only once
-# everything has succeeded. A seed that dies halfway therefore leaves no marker,
-# and the harness reads that as "this database is not a company" and refuses to
-# measure it. That is the whole protection against running against a half-built
-# database, and it depends on nothing else being written after the marker.
+# This script clears the marker before it touches anything and does NOT write it
+# back. bin/seed-company.sh does that, after it has minted a session for every
+# employee — because a company nobody can log into is not a finished company,
+# and the marker has to be the last thing that happens or it certifies work that
+# has not been done. It certified exactly that for one release: the marker
+# landed three seconds before the sessions did.
 #
 # Run via:
 #   docker exec <perf-container> bin/rails runner /rails/tmp/seed_company.rb
@@ -221,7 +222,10 @@ with_history.each do |room_id|
   )
 end
 
-# ── the marker, last ──────────────────────────────────────────────────────────
+# ── the manifest ──────────────────────────────────────────────────────────────
+#
+# Printed, not written. The caller mints sessions next and writes this back as
+# the marker once that has succeeded.
 sorted = sizes.sort
 manifest = {
   "employees" => EMPLOYEES,
@@ -237,8 +241,7 @@ manifest = {
   "took_seconds" => (Time.current - started).round
 }
 
-File.write(MARKER_PATH, JSON.pretty_generate(manifest))
-log "done in #{manifest['took_seconds']}s — #{EMPLOYEES} employees, #{team_rooms.length + 1} rooms " \
+log "rooms done in #{manifest['took_seconds']}s — #{EMPLOYEES} employees, #{team_rooms.length + 1} rooms " \
     "(team median #{manifest['team_room_sizes']['median']}, p95 #{manifest['team_room_sizes']['p95']})"
 
 puts JSON.generate(manifest)
