@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A real *exec.ExitError with the code we want, since one cannot be built by
@@ -28,7 +29,7 @@ func exitError(t *testing.T, code int) error {
 // must be distinguishable from a run that broke. A dashboard that only sees the
 // process state calls the most interesting run of the day "failed".
 func TestThresholdBreachIsAResultRatherThanABrokenRun(t *testing.T) {
-	reg := NewRegistry(t.TempDir(), "bin/publish")
+	reg := NewRegistry(RegistryOptions{HarnessDir: t.TempDir(), PublishCmd: "bin/publish"})
 	run := &Run{ID: "20260101-000000", State: StateRunning}
 	reg.runs[run.ID] = run
 
@@ -46,7 +47,7 @@ func TestThresholdBreachIsAResultRatherThanABrokenRun(t *testing.T) {
 }
 
 func TestAnOrdinaryFailureIsNotAThresholdBreach(t *testing.T) {
-	reg := NewRegistry(t.TempDir(), "bin/publish")
+	reg := NewRegistry(RegistryOptions{HarnessDir: t.TempDir(), PublishCmd: "bin/publish"})
 	run := &Run{ID: "20260101-000001", State: StateRunning}
 	reg.runs[run.ID] = run
 
@@ -62,7 +63,7 @@ func TestAnOrdinaryFailureIsNotAThresholdBreach(t *testing.T) {
 // k6's whole output — and a watcher that saw an empty publish state during it
 // stopped waiting and offered to publish results that were already on their way.
 func TestResultsOnTheirWayAreMarkedPending(t *testing.T) {
-	reg := NewRegistry(t.TempDir(), "bin/publish")
+	reg := NewRegistry(RegistryOptions{HarnessDir: t.TempDir(), PublishCmd: "bin/publish"})
 	run := &Run{ID: "20260101-000002", State: StateRunning}
 	reg.runs[run.ID] = run
 
@@ -79,7 +80,7 @@ func TestResultsOnTheirWayAreMarkedPending(t *testing.T) {
 // With no publish command there is nothing coming, and a caller must be free to
 // ask for it by hand rather than waiting on something that will never happen.
 func TestNothingIsPendingWithoutAPublishCommand(t *testing.T) {
-	reg := NewRegistry(t.TempDir(), "")
+	reg := NewRegistry(RegistryOptions{HarnessDir: t.TempDir()})
 	run := &Run{ID: "20260101-000003", State: StateRunning}
 	reg.runs[run.ID] = run
 
@@ -93,7 +94,7 @@ func TestNothingIsPendingWithoutAPublishCommand(t *testing.T) {
 // A cancelled run is not a result. Nothing publishes it, so nothing may claim
 // results are coming.
 func TestACancelledRunPublishesNothing(t *testing.T) {
-	reg := NewRegistry(t.TempDir(), "bin/publish")
+	reg := NewRegistry(RegistryOptions{HarnessDir: t.TempDir(), PublishCmd: "bin/publish"})
 	run := &Run{ID: "20260101-000004", State: StateCanceled}
 	reg.runs[run.ID] = run
 
@@ -149,7 +150,7 @@ func TestAnUnseededDatabaseReportsNoCompany(t *testing.T) {
 	dir := t.TempDir()
 	writeFakeSeedScript(t, dir, "")
 
-	reg := NewRegistry(dir, "")
+	reg := NewRegistry(RegistryOptions{HarnessDir: dir})
 	got, err := reg.seededCompany()
 	if err != nil {
 		t.Fatalf("seededCompany: %v", err)
@@ -163,7 +164,7 @@ func TestASeededDatabaseReportsItsSize(t *testing.T) {
 	dir := t.TempDir()
 	writeFakeSeedScript(t, dir, `{"employees": 300, "all_hands_room_id": 12}`)
 
-	reg := NewRegistry(dir, "")
+	reg := NewRegistry(RegistryOptions{HarnessDir: dir})
 	got, err := reg.seededCompany()
 	if err != nil {
 		t.Fatalf("seededCompany: %v", err)
@@ -177,7 +178,7 @@ func TestASeededDatabaseReportsItsSize(t *testing.T) {
 // rebuilt underneath the application, so a second run or a variant switch
 // starting then would measure something that is still being built.
 func TestSeedingIsBusy(t *testing.T) {
-	reg := NewRegistry(t.TempDir(), "")
+	reg := NewRegistry(RegistryOptions{HarnessDir: t.TempDir()})
 	reg.runs["20260101-000000"] = &Run{ID: "20260101-000000", State: StateSeeding}
 
 	if _, err := reg.Start(StartRequest{Scenario: "chat", Levers: map[string]string{"PEOPLE": "10"}}); !errors.Is(err, ErrBusy) {
@@ -189,6 +190,112 @@ func TestSeedingIsBusy(t *testing.T) {
 	if reg.Active() == nil {
 		t.Error("a seeding run must count as the active run")
 	}
+}
+
+// Which box generated the load is part of the result, not a detail of the
+// service: a wired desktop on the target's own LAN and a laptop on Wi-Fi are
+// different experiments. The name has to reach bin/run.sh, because that is what
+// writes run-config.txt — the record the dashboard imports.
+func TestTheMachineNameReachesTheRunScript(t *testing.T) {
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, "env.txt")
+	writeFakeRunScript(t, dir, envPath)
+
+	reg := NewRegistry(RegistryOptions{HarnessDir: dir, Machine: "desktop"})
+
+	run := &Run{
+		ID:         "20260101-000000",
+		State:      StateRunning,
+		ResultsDir: ".",
+		LogPath:    filepath.Join(dir, "runner.log"),
+		Machine:    reg.Machine(),
+	}
+	reg.runs[run.ID] = run
+
+	if err := reg.launch(run, "scenarios/chat.js", map[string]string{"PEOPLE": "10"}); err != nil {
+		t.Fatalf("launch: %v", err)
+	}
+
+	waitFor(t, func() bool { return !reg.mustGet(t, run.ID).Active() })
+
+	recorded, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("the fake run.sh recorded nothing: %v", err)
+	}
+	if got := strings.TrimSpace(string(recorded)); got != "desktop" {
+		t.Errorf("GENERATOR_MACHINE reached run.sh as %q, want %q", got, "desktop")
+	}
+}
+
+// A runner with no name must not pass an empty one: bin/run.sh falls back to the
+// hostname, and it can only do that if the variable is absent rather than blank.
+func TestAnUnnamedRunnerPassesNoMachineAtAll(t *testing.T) {
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, "env.txt")
+	writeFakeRunScript(t, dir, envPath)
+
+	reg := NewRegistry(RegistryOptions{HarnessDir: dir})
+
+	run := &Run{
+		ID:         "20260101-000001",
+		State:      StateRunning,
+		ResultsDir: ".",
+		LogPath:    filepath.Join(dir, "runner.log"),
+	}
+	reg.runs[run.ID] = run
+
+	if err := reg.launch(run, "scenarios/chat.js", nil); err != nil {
+		t.Fatalf("launch: %v", err)
+	}
+
+	waitFor(t, func() bool { return !reg.mustGet(t, run.ID).Active() })
+
+	recorded, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("the fake run.sh recorded nothing: %v", err)
+	}
+	if got := strings.TrimSpace(string(recorded)); got != "<unset>" {
+		t.Errorf("GENERATOR_MACHINE = %q, want it unset so run.sh can fall back", got)
+	}
+}
+
+// writeFakeRunScript stands in for bin/run.sh, recording the machine name it was
+// given so a test can check the variable actually arrived.
+func writeFakeRunScript(t *testing.T, dir, envPath string) {
+	t.Helper()
+
+	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s' \"${GENERATOR_MACHINE-<unset>}\" > %q\n", envPath)
+	if err := os.WriteFile(filepath.Join(dir, "bin", "run.sh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (reg *Registry) mustGet(t *testing.T, id string) *Run {
+	t.Helper()
+
+	run, ok := reg.Get(id)
+	if !ok {
+		t.Fatalf("no run %s", id)
+	}
+	return run
+}
+
+// waitFor polls until the condition holds, since launch() hands the process to a
+// goroutine and returns immediately.
+func waitFor(t *testing.T, done func() bool) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if done() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for the run to finish")
 }
 
 // writeFakeSeedScript stands in for bin/seed-company.sh, which needs a machine.
@@ -215,7 +322,7 @@ func TestARunNeedsAnIdentityPerEmployee(t *testing.T) {
 	dir := t.TempDir()
 	writeSessionPool(t, dir, 100)
 
-	reg := NewRegistry(dir, "")
+	reg := NewRegistry(RegistryOptions{HarnessDir: dir})
 	err := reg.checkIdentities(&Run{ID: "20260101-000000", Employees: 300})
 
 	if err == nil {
@@ -230,7 +337,7 @@ func TestEnoughIdentitiesIsFine(t *testing.T) {
 	dir := t.TempDir()
 	writeSessionPool(t, dir, 300)
 
-	reg := NewRegistry(dir, "")
+	reg := NewRegistry(RegistryOptions{HarnessDir: dir})
 	if err := reg.checkIdentities(&Run{ID: "20260101-000001", Employees: 300}); err != nil {
 		t.Errorf("300 identities for 300 employees should pass, got: %v", err)
 	}
@@ -239,7 +346,7 @@ func TestEnoughIdentitiesIsFine(t *testing.T) {
 // smoke asks for no company, so it needs no identities and must not be blocked
 // by a session pool that happens to be small or missing.
 func TestAScenarioWithNoCompanyNeedsNoIdentities(t *testing.T) {
-	reg := NewRegistry(t.TempDir(), "")
+	reg := NewRegistry(RegistryOptions{HarnessDir: t.TempDir()})
 
 	if err := reg.checkIdentities(&Run{ID: "20260101-000002", Employees: 0}); err != nil {
 		t.Errorf("a run with no company should not need a session pool, got: %v", err)

@@ -95,6 +95,35 @@ See [runner/README.md](runner/README.md).
 The dashboard offers launching **only where a runner answers**, so the deployed
 instance on the VPS stays read-only.
 
+### Two machines can generate the load
+
+A runner also runs on the wired Fedora desktop, and Readout's launch form asks
+which machine to use.
+
+```sh
+scp deploy/provision-desktop.sh desktop:/tmp/ && ssh desktop 'bash /tmp/provision-desktop.sh'
+```
+
+That box shares a LAN with the Campfire host, where this Mac is on Wi-Fi. Since a
+room page is ~400KB, the wireless link can saturate before the application does —
+and `bin/sample-server.sh` exists precisely because those two look identical from
+the client side. Generating the same load from the wire is the cheapest way to
+settle it. The desktop is also 16 cores against a laptop's budget, so it is much
+less likely to be the thing that runs out first.
+
+`--machine <key>` is what names a runner; it reaches `bin/run.sh` as
+`GENERATOR_MACHINE` and is written into every `run-config.txt`, so results say
+which box produced them. Started without it, `bin/run.sh` falls back to the short
+hostname — true, but note that **both Fedora boxes here report `fedora`**.
+
+The k6 version is pinned to match across machines. Different versions compute and
+emit metrics differently, so two generators on two versions produce numbers that
+cannot be compared, which defeats the point of choosing between them.
+
+One test runs at a time **across all machines**. A runner enforces that within
+its own process and cannot see the others; the dashboard is the only thing that
+can see both, so it refuses the second launch.
+
 ## Load models, and why it matters
 
 `browsing.js` and `ramp.js` are **closed-loop**: a virtual user acts, sleeps its

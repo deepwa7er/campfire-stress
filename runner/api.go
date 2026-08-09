@@ -69,6 +69,18 @@ func (a *API) health(w http.ResponseWriter, r *http.Request) {
 	if active != nil {
 		body["active_run"] = active.ID
 	}
+
+	// Which machine answered.
+	//
+	// The dashboard reaches runners by IP — a container cannot resolve MagicDNS,
+	// so the address is resolved on the host and passed in — and an address that
+	// has moved would otherwise be undetectable: the wrong box answers happily
+	// and every run it produces is labelled with the machine the dashboard meant
+	// to ask. Naming itself here is what lets the caller notice instead.
+	if machine := a.registry.Machine(); machine != "" {
+		body["machine"] = machine
+	}
+
 	writeJSON(w, http.StatusOK, body)
 }
 

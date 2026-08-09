@@ -40,6 +40,14 @@ type Run struct {
 	LogPath    string            `json:"log_path"`
 	Error      string            `json:"error,omitempty"`
 
+	// Which generator machine produced this run.
+	//
+	// Reported on the run itself, not just on the service, so a dashboard
+	// watching a run in flight can name the machine before any results have
+	// been written. Once the run finishes the same value is in its
+	// run-config.txt, which is what the dashboard imports — see bin/run.sh.
+	Machine string `json:"machine,omitempty"`
+
 	// Publishing is what carries a finished run's results to the dashboard.
 	// It matters because the dashboard may not be on this machine: the results
 	// are written here, so something has to push them.
@@ -96,6 +104,7 @@ type Registry struct {
 	order      []string
 	harnessDir string
 	publishCmd string
+	machine    string
 
 	// What a variant switch is doing, guarded by the same mutex as the runs —
 	// because whether a switch may start depends on whether a run is active,
@@ -103,13 +112,41 @@ type Registry struct {
 	variant VariantState
 }
 
-func NewRegistry(harnessDir, publishCmd string) *Registry {
+// RegistryOptions is what a registry needs to know about the machine it runs on.
+//
+// A struct rather than positional arguments because two of the three are
+// optional and both are strings: `NewRegistry(dir, "", "")` at a call site says
+// nothing about which empty string is the publish command and which is the
+// machine.
+type RegistryOptions struct {
+	// The campfire-stress checkout this runner drives.
+	HarnessDir string
+
+	// Run after each finished run, to carry results to the dashboard. Empty
+	// disables publishing entirely.
+	PublishCmd string
+
+	// Which generator machine this is, as the dashboard names it.
+	//
+	// Load can now be generated from more than one box, and a run's numbers
+	// cannot be read without knowing which — a wired desktop on the same LAN as
+	// the target and a laptop on Wi-Fi are different experiments. Empty falls
+	// back to the machine's short hostname in bin/run.sh, so a runner started
+	// without it still records something true.
+	Machine string
+}
+
+func NewRegistry(opts RegistryOptions) *Registry {
 	return &Registry{
 		runs:       map[string]*Run{},
-		harnessDir: harnessDir,
-		publishCmd: publishCmd,
+		harnessDir: opts.HarnessDir,
+		publishCmd: opts.PublishCmd,
+		machine:    opts.Machine,
 	}
 }
+
+// Machine is which generator this runner is, for callers that need to say so.
+func (reg *Registry) Machine() string { return reg.machine }
 
 var ErrBusy = fmt.Errorf("a load test is already running")
 
@@ -169,6 +206,7 @@ func (reg *Registry) Start(req StartRequest) (*Run, error) {
 		StartedAt:  time.Now(),
 		ResultsDir: resultsDir,
 		LogPath:    filepath.Join(reg.harnessDir, resultsDir, "runner.log"),
+		Machine:    reg.machine,
 	}
 
 	// A run whose company has to be built first starts in `seeding`, and says
@@ -335,6 +373,15 @@ func (reg *Registry) launch(run *Run, scenarioPath string, env map[string]string
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	cmd.Env = append(os.Environ(), "RUN_STAMP="+run.ID)
+
+	// Named for the results directory rather than left to the machine to work
+	// out. run.sh falls back to the short hostname, which is enough to tell one
+	// box from another but not to match what the dashboard calls it — and the
+	// two Fedora boxes on this tailnet both report `fedora`.
+	if reg.machine != "" {
+		cmd.Env = append(cmd.Env, "GENERATOR_MACHINE="+reg.machine)
+	}
+
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}

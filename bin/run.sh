@@ -24,8 +24,22 @@ STAMP="${RUN_STAMP:-$(date +%Y%m%d-%H%M%S)}"
 OUTDIR="results/${STAMP}"
 mkdir -p "$OUTDIR"
 
+# Which machine is generating the load.
+#
+# Load can be generated from more than one box, and the numbers cannot be read
+# without knowing which: a wired desktop on the target's own LAN and a laptop on
+# Wi-Fi are different experiments, and the link saturating is a result this
+# harness is specifically built to distinguish from the app saturating.
+#
+# The runner service passes GENERATOR_MACHINE so the name matches what the
+# dashboard calls this box. A run started straight from the CLI has no such
+# name, so it falls back to the short hostname — true, and enough to tell one
+# generator from another, though note both Fedora boxes here report `fedora`.
+MACHINE="${GENERATOR_MACHINE:-$(hostname -s | tr '[:upper:]' '[:lower:]')}"
+
 echo "==> scenario: $SCENARIO"
 echo "==> results:  $OUTDIR"
+echo "==> machine:  $MACHINE"
 echo "==> target:   ${CAMPFIRE_URL:-http://100.100.110.47}"
 
 # Which server produced these numbers.
@@ -66,6 +80,7 @@ echo "==> server:   $(printf '%s' "$VARIANT_LINES" | tr '\n' ' ')"
   echo "scenario=$SCENARIO"
   echo "target=${CAMPFIRE_URL:-http://100.100.110.47}"
   echo "generator=$(hostname)"
+  echo "machine=$MACHINE"
   echo "k6=$(k6 version 2>/dev/null | head -1)"
   printf '%s\n' "$VARIANT_LINES"
   for v in VUS USER_POOL SESSION_SECONDS RAMP_UP HOLD RAMP_DOWN \

@@ -9,11 +9,35 @@ directory lives, and where the CPU to generate load actually is.
 
 ```sh
 go build -o ../bin/runner .
-../bin/runner --harness .. --addr 127.0.0.1:7881
+../bin/runner --harness .. --addr 127.0.0.1:7881 --machine mac
 ```
 
 On first start it writes a random token to `<harness>/.runner-token` (mode 0600).
 Readout reads that file.
+
+## Which machine this is
+
+`--machine` names the generator this runner drives, using the same key the
+dashboard offers in its machine picker (`mac`, `desktop`). It is passed to
+`bin/run.sh` as `GENERATOR_MACHINE` and lands in each run's `run-config.txt`, so
+the record on disk says which box produced the numbers — which is the half that
+survives, and the half the dashboard imports.
+
+This matters because load can be generated from more than one machine and the
+results are not comparable without knowing which. The wired desktop shares a LAN
+with the Campfire host; this Mac is on Wi-Fi, and a ~400KB room page can saturate
+that link before the application saturates. A run that cannot name its generator
+cannot distinguish those.
+
+`/healthz` reports the name too. The dashboard reaches runners **by IP** — a
+container on the VPS cannot resolve MagicDNS, so addresses are resolved on the
+host and passed in — and an address that has moved is otherwise undetectable:
+the wrong box answers happily and its runs are labelled with the machine the
+dashboard meant to ask. Naming itself in `/healthz` is what lets the caller
+notice.
+
+Left unset, `bin/run.sh` falls back to the short hostname. That is true but not
+ideal here: **both Fedora boxes on this tailnet report `fedora`**.
 
 ## It is not a command executor
 

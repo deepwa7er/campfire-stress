@@ -129,7 +129,7 @@ func TestReadVariantsReportsABrokenManifest(t *testing.T) {
 // measuring it does not produce a comparison; it produces one run that measured
 // two different servers and cannot say which.
 func TestSwitchIsRefusedWhileARunIsActive(t *testing.T) {
-	reg := NewRegistry(t.TempDir(), "")
+	reg := NewRegistry(RegistryOptions{HarnessDir: t.TempDir()})
 	reg.runs["20260101-000000"] = &Run{ID: "20260101-000000", State: StateRunning}
 
 	if err := reg.SwitchVariant("stock"); !errors.Is(err, ErrBusy) {
@@ -145,7 +145,7 @@ func TestSwitchIsRefusedWhileARunIsActive(t *testing.T) {
 // The mirror of the rule above: a run started mid-switch would measure a
 // container that is restarting underneath it.
 func TestStartIsRefusedWhileSwitching(t *testing.T) {
-	reg := NewRegistry(t.TempDir(), "")
+	reg := NewRegistry(RegistryOptions{HarnessDir: t.TempDir()})
 	reg.variant = VariantState{State: VariantSwitching, Target: "tuned"}
 
 	_, err := reg.Start(StartRequest{Scenario: "chat", Levers: map[string]string{"PEOPLE": "10"}})
@@ -163,7 +163,7 @@ func TestStartIsRefusedWhileSwitching(t *testing.T) {
 }
 
 func TestSwitchIsRefusedWhileAnotherSwitchRuns(t *testing.T) {
-	reg := NewRegistry(t.TempDir(), "")
+	reg := NewRegistry(RegistryOptions{HarnessDir: t.TempDir()})
 	reg.variant = VariantState{State: VariantSwitching, Target: "tuned"}
 
 	if err := reg.SwitchVariant("stock"); err == nil {
@@ -180,7 +180,7 @@ func TestSwitchIsRefusedWhileAnotherSwitchRuns(t *testing.T) {
 // redeploy and a health check, and the build alone can take minutes — so
 // "switching…" on its own leaves a watcher unable to tell working from hung.
 func TestASwitchReportsWhatItIsDoing(t *testing.T) {
-	reg := NewRegistry(t.TempDir(), "")
+	reg := NewRegistry(RegistryOptions{HarnessDir: t.TempDir()})
 	reg.variant = VariantState{State: VariantSwitching, Target: "tuned"}
 	narrator := &phaseNarrator{record: reg.recordSwitchStep}
 
@@ -205,7 +205,7 @@ func TestASwitchReportsWhatItIsDoing(t *testing.T) {
 
 // The last thing a finished switch printed is not what is happening now.
 func TestStepsAreIgnoredOnceTheSwitchIsOver(t *testing.T) {
-	reg := NewRegistry(t.TempDir(), "")
+	reg := NewRegistry(RegistryOptions{HarnessDir: t.TempDir()})
 	reg.variant = VariantState{State: VariantIdle, Target: "tuned"}
 
 	(&phaseNarrator{record: reg.recordSwitchStep}).Write([]byte("==> now running:\n"))
@@ -218,7 +218,7 @@ func TestStepsAreIgnoredOnceTheSwitchIsOver(t *testing.T) {
 // A failure is almost always a sentence from ssh, once or docker, and "failed"
 // with no cause is not worth reporting.
 func TestTheOutputIsKeptForAFailureMessage(t *testing.T) {
-	reg := NewRegistry(t.TempDir(), "")
+	reg := NewRegistry(RegistryOptions{HarnessDir: t.TempDir()})
 	reg.variant = VariantState{State: VariantSwitching}
 	narrator := &phaseNarrator{record: reg.recordSwitchStep}
 
@@ -234,7 +234,7 @@ func TestTheOutputIsKeptForAFailureMessage(t *testing.T) {
 // about a missing profile file. Taking simply the last line reported that
 // greeting as the step, which is how this was found.
 func TestOnlyTheScriptsOwnPhasesBecomeSteps(t *testing.T) {
-	reg := NewRegistry(t.TempDir(), "")
+	reg := NewRegistry(RegistryOptions{HarnessDir: t.TempDir()})
 	reg.variant = VariantState{State: VariantSwitching, Target: "tuned"}
 	narrator := &phaseNarrator{record: reg.recordSwitchStep}
 
