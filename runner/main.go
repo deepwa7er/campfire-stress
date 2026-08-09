@@ -35,6 +35,7 @@ func main() {
 		harness    = flag.String("harness", ".", "path to the campfire-stress checkout")
 		tokenFile  = flag.String("token-file", "", "file holding the shared token (default <harness>/.runner-token)")
 		publishCmd = flag.String("publish-cmd", "", "command run after each finished run, to ship results to the dashboard")
+		machine    = flag.String("machine", "", "which generator machine this is, as the dashboard names it (e.g. mac, desktop)")
 		rebuild    = flag.Bool("rebuild-progress", false, "rebuild progress.json for the named results directories (default: every run under <harness>/results), then exit")
 	)
 	flag.Parse()
@@ -75,7 +76,11 @@ func main() {
 		log.Fatalf("token: %v", err)
 	}
 
-	registry := NewRegistry(harnessDir, *publishCmd)
+	registry := NewRegistry(RegistryOptions{
+		HarnessDir: harnessDir,
+		PublishCmd: *publishCmd,
+		Machine:    *machine,
+	})
 	server := &http.Server{
 		Addr:    listenAddr,
 		Handler: NewAPI(registry, token),
@@ -86,7 +91,8 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("runner listening on %s (harness: %s)", listenAddr, harnessDir)
+		log.Printf("runner listening on %s (harness: %s, machine: %s)",
+			listenAddr, harnessDir, describeMachine(*machine))
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("listen: %v", err)
 		}
@@ -105,6 +111,15 @@ func main() {
 	defer cancel()
 	_ = server.Shutdown(ctx)
 	registry.ShutdownAll()
+}
+
+// describeMachine says so plainly when this runner has no name, rather than
+// logging an empty field that reads as a formatting bug.
+func describeMachine(machine string) string {
+	if machine == "" {
+		return "unnamed (bin/run.sh will record the hostname)"
+	}
+	return machine
 }
 
 // loadOrCreateToken reads the shared token, generating one on first run.

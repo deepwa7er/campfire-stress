@@ -25,6 +25,12 @@
 
   --publish-cmd ships each finished run's results to the dashboard, since the
   results are written here and the dashboard is not.
+
+  --machine names this box in the dashboard's machine picker. Load can also be
+  generated from the wired Fedora desktop, and which one produced a set of
+  numbers changes how they read: that box shares a LAN with the Campfire host,
+  while this one is on Wi-Fi, where a ~400KB room page can saturate the link
+  before the application saturates. See deploy/provision-desktop.sh for its side.
 -->
 <plist version="1.0">
 <dict>
@@ -36,7 +42,7 @@
     <string>/opt/homebrew/bin/fish</string>
     <string>-l</string>
     <string>-c</string>
-    <string>exec __HOME__/code/campfire-stress/bin/runner --harness __HOME__/code/campfire-stress --addr tailscale:7881 --publish-cmd __HOME__/code/readout/bin/publish</string>
+    <string>exec __HOME__/code/campfire-stress/bin/runner --harness __HOME__/code/campfire-stress --addr tailscale:7881 --machine mac --publish-cmd __HOME__/code/readout/bin/publish</string>
   </array>
 
   <key>RunAtLoad</key>
