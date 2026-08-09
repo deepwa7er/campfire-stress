@@ -41,8 +41,28 @@ done
 
 MACHINE=desktop
 PORT=7881
-CAMPFIRE_HOST=100.100.110.47
 CAMPFIRE_USER=deepwater
+
+# The Campfire host, twice, because the two addresses are not interchangeable.
+#
+# HTTP goes to the TAILNET address and must keep doing so. Two Campfire
+# instances share that box and are told apart *only* by the Host header:
+# 100.100.110.47 is the throwaway performance instance, the MagicDNS name is
+# real chat. Sending load to the LAN address would carry the wrong Host and
+# write junk into real conversations.
+#
+# SSH goes to the LAN address, and must, because this box and that one are on
+# the same wire. Tailscale SSH answers port 22 on the tailnet address and this
+# tailnet's ACL runs it in `check` mode, which demands an interactive browser
+# approval — so a run started from the dashboard hangs forever at seeding with
+# nobody watching. The LAN address reaches plain sshd and authenticates with
+# this machine's key.
+#
+# The cost is that this is a DHCP address. If the lease moves, seeding and
+# sampling fail at the start of a run rather than quietly producing bad numbers,
+# and the fix is to correct it here.
+CAMPFIRE_HTTP_HOST=100.100.110.47
+CAMPFIRE_SSH_HOST=192.168.0.132
 
 CODE="${HOME}/code"
 HARNESS="${CODE}/campfire-stress"
@@ -107,26 +127,35 @@ echo "    $(ls -lh "${HARNESS}/bin/runner" | awk '{print $5}')"
 
 # --- reaching the machine under test ---------------------------------------
 
-say "checking ssh to the Campfire host"
-ssh-keygen -F "$CAMPFIRE_HOST" >/dev/null 2>&1 || \
-  ssh-keyscan -H "$CAMPFIRE_HOST" >> "${HOME}/.ssh/known_hosts" 2>/dev/null
+say "checking ssh to the Campfire host over the LAN"
+mkdir -p "${HOME}/.ssh"
+ssh-keygen -F "$CAMPFIRE_SSH_HOST" >/dev/null 2>&1 || \
+  ssh-keyscan -H "$CAMPFIRE_SSH_HOST" >> "${HOME}/.ssh/known_hosts" 2>/dev/null
 
-if ssh -o BatchMode=yes -o ConnectTimeout=8 "${CAMPFIRE_USER}@${CAMPFIRE_HOST}" true 2>/dev/null; then
-  echo "    ${CAMPFIRE_USER}@${CAMPFIRE_HOST} reachable"
+# Bounded rather than open-ended. The failure this replaced was an ssh that hung
+# indefinitely waiting on a browser approval nobody was there to give, and a
+# provisioning script that hangs is harder to diagnose than one that fails.
+if timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=8 \
+     "${CAMPFIRE_USER}@${CAMPFIRE_SSH_HOST}" true 2>/dev/null; then
+  echo "    ${CAMPFIRE_USER}@${CAMPFIRE_SSH_HOST} reachable"
 else
   cat >&2 <<EOF
-!! cannot ssh to ${CAMPFIRE_USER}@${CAMPFIRE_HOST} without a password.
+!! cannot ssh to ${CAMPFIRE_USER}@${CAMPFIRE_SSH_HOST} without a password.
 
    The harness needs it for all three of seeding a company, minting sessions and
    sampling server CPU during a run — so a run started from the dashboard would
    fail partway rather than at the start.
 
-   Authorise this box's key from the Mac:
+   Authorise this box's key, from the Mac:
 
-     ssh-copy-id -i ~/.ssh/id_ed25519.pub ${CAMPFIRE_USER}@${CAMPFIRE_HOST}
+     ssh desktop cat ~/.ssh/id_ed25519.pub \\
+       | ssh laptop 'cat >> ~/.ssh/authorized_keys'
 
-   or append $(cat "${HOME}/.ssh/id_ed25519.pub" 2>/dev/null | cut -c1-24)... to
-   ${CAMPFIRE_USER}@${CAMPFIRE_HOST}:~/.ssh/authorized_keys
+   If it is the ADDRESS that is wrong rather than the key, that box's DHCP lease
+   has moved: check \`ip -4 addr\` on it and update CAMPFIRE_SSH_HOST at the top
+   of this script. Note that the tailnet address will not work here — Tailscale
+   SSH answers port 22 there and this tailnet's ACL runs it in \`check\` mode,
+   which waits for a browser approval that a background run will never get.
 EOF
   exit 1
 fi
@@ -142,8 +171,11 @@ chmod 600 "${HOME}/.ssh/config"
 if ! grep -qE '^Host laptop$' "${HOME}/.ssh/config"; then
   cat >> "${HOME}/.ssh/config" <<EOF
 
+# The LAN address rather than the tailnet one, for the reason given in
+# deploy/provision-desktop.sh: Tailscale SSH answers port 22 on the tailnet
+# address and waits for an interactive approval that a background run cannot give.
 Host laptop
-    HostName ${CAMPFIRE_HOST}
+    HostName ${CAMPFIRE_SSH_HOST}
     User ${CAMPFIRE_USER}
     IdentityFile ~/.ssh/id_ed25519
     IdentitiesOnly yes
@@ -210,6 +242,22 @@ WorkingDirectory=${HARNESS}
 # A user unit inherits almost no PATH, and bin/run.sh shells out to k6, ssh and
 # git. k6 in particular lives under \$HOME here rather than in a system path.
 Environment=PATH=${PATH_FOR_UNIT}
+
+# Seeding, session minting and CPU sampling all ssh to the Campfire host, and
+# from this box that must go over the LAN. Tailscale SSH answers port 22 on the
+# tailnet address and this tailnet's ACL runs it in \`check\` mode, so a run
+# started from the dashboard would hang at seeding waiting for a browser
+# approval nobody is there to give.
+#
+# HTTP load is NOT redirected: it keeps going to ${CAMPFIRE_HTTP_HOST}, because
+# the two Campfire instances on that box are told apart only by the Host header
+# and the LAN address would reach real chat.
+Environment=CAMPFIRE_SSH=${CAMPFIRE_USER}@${CAMPFIRE_SSH_HOST}
+
+# Stated rather than left to config.js's default. It is the same value, and it
+# is the one setting here where being wrong writes into real chat instead of
+# failing — so it is worth being able to read it off the unit.
+Environment=CAMPFIRE_URL=http://${CAMPFIRE_HTTP_HOST}
 
 # Binds this machine's tailnet IPv4, resolved at startup, so the dashboard on the
 # VPS can drive it — the same arrangement as the Mac's launchd agent, and the
